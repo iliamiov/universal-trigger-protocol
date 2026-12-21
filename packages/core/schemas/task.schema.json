@@ -1,0 +1,320 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "universaltrigger-task-0.1",
+  "title": "Universal Trigger Protocol task",
+  "description": "The signed description of one task. JWS typ: universaltrigger-task+jwt.",
+  "type": "object",
+  "required": [
+    "universaltrigger",
+    "id",
+    "issuer",
+    "issuer_name",
+    "issued_at",
+    "expires_at",
+    "type",
+    "title",
+    "asks",
+    "action",
+    "result_to",
+    "web_url"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "universaltrigger": {
+      "const": "0.1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{8,64}$"
+    },
+    "issuer": {
+      "type": "string",
+      "pattern": "^https?://[^/?#@\\s]+$",
+      "maxLength": 255,
+      "description": "Origin that serves and signs this document."
+    },
+    "issuer_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 60
+    },
+    "issued_at": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix seconds."
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix seconds, at most one hour after issued_at."
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,31}$",
+      "description": "For grouping and icons only, such as checkin, charge, rebook, form, order or shop."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 60
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "place": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "Where the person is, such as a table or stall."
+    },
+    "notice": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "description": "A warning to show before approval, such as a safety note or a cancellation term."
+    },
+    "screen": {
+      "type": "object",
+      "description": "Present when a live screen is waiting.",
+      "required": [
+        "session",
+        "match_code"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "match_code": {
+          "type": "string",
+          "pattern": "^[0-9]{2,4}$",
+          "description": "Shown on the screen and on the approval sheet."
+        }
+      }
+    },
+    "asks": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "$ref": "#/$defs/ask"
+      }
+    },
+    "cost": {
+      "$ref": "#/$defs/cost"
+    },
+    "action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Send the approved values to the issuer.",
+          "required": [
+            "type",
+            "url"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "submit"
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^https?://[^\\s]+$",
+              "maxLength": 2048
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Buy these items through the issuer's UCP checkout.",
+          "required": [
+            "type",
+            "items"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "ucp"
+            },
+            "items": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 20,
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "description": "One exact variant.",
+                    "required": [
+                      "id",
+                      "quantity"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "quantity": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 999
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "A product whose variant is chosen through the issuer's UCP catalog.",
+                    "required": [
+                      "product_id",
+                      "quantity"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "product_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "quantity": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 999
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Finish on web_url.",
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "web"
+            }
+          }
+        }
+      ]
+    },
+    "result_to": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "person",
+          "screen"
+        ]
+      }
+    },
+    "web_url": {
+      "type": "string",
+      "pattern": "^https?://[^\\s]+$",
+      "maxLength": 2048,
+      "description": "The same task as a normal web page."
+    }
+  },
+  "$defs": {
+    "ask": {
+      "type": "object",
+      "required": [
+        "field",
+        "label",
+        "reason",
+        "required"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "type": "string",
+          "pattern": "^(full_name|recipient_name|email|phone|postal_address|postal_code|date_of_birth|booking_reference|loyalty_number|vehicle_plate|allergies|emergency_contact|custom:[a-z0-9_]{1,40})$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Shown to the person next to the value."
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "description": "When present, the value must be one of these."
+        }
+      }
+    },
+    "cost": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "free"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "amount",
+            "currency",
+            "paid_with"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "exact",
+                "up_to"
+              ]
+            },
+            "amount": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Minor units, such as cents."
+            },
+            "currency": {
+              "type": "string",
+              "pattern": "^[A-Z]{3}$"
+            },
+            "paid_with": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "description": "How the issuer will charge, such as the card on file for a booking."
+            }
+          }
+        }
+      ]
+    }
+  }
+}

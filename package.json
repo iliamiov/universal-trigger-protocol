@@ -1,0 +1,26 @@
+{
+  "name": "universal-trigger-protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Universal Trigger Protocol: a concept for starting any real-world task in your own AI app",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "pretest": "node scripts/build.mjs",
+    "test": "node --test packages/*/test/*.test.ts",
+    "predemo": "node scripts/build.mjs",
+    "demo": "node packages/demo/src/server.ts",
+    "app": "node packages/cli/src/index.ts"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iliamiov/universal-trigger-protocol.git"
+  }
+}

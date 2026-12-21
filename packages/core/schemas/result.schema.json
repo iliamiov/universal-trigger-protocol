@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "universaltrigger-result-0.1",
+  "title": "Universal Trigger Protocol result",
+  "description": "The signed outcome of one task. JWS typ: universaltrigger-result+jwt.",
+  "type": "object",
+  "required": [
+    "universaltrigger",
+    "issuer",
+    "task_id",
+    "status",
+    "message",
+    "finished_at"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "universaltrigger": {
+      "const": "0.1"
+    },
+    "issuer": {
+      "type": "string",
+      "pattern": "^https?://[^/?#@\\s]+$",
+      "maxLength": 255
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{8,64}$"
+    },
+    "status": {
+      "enum": [
+        "done",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "reference": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "The issuer's own booking or order number."
+    },
+    "details": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": [
+          "label",
+          "value"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "value": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        }
+      }
+    },
+    "finished_at": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "task": "<the exact signed task the person saw>",
+  "decision": "approve",
+  "values": {
+    "full_name": "Alex Rivera",
+    "booking_reference": "HH4821"
+  }
+}

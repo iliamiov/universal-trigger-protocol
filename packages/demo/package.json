@@ -1,0 +1,28 @@
+{
+  "name": "@universaltrigger/demo",
+  "version": "0.1.0",
+  "description": "Universal Trigger Protocol concept, draft 0.1: a hotel check-in screen and a mock UCP shop, for localhost only.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "universaltrigger",
+    "qr",
+    "nfc",
+    "ai-agents"
+  ],
+  "files": [
+    "dist",
+    "src"
+  ],
+  "main": "./dist/server.js",
+  "exports": {
+    ".": {
+      "types": "./src/server.ts",
+      "import": "./dist/server.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "private": true
+}

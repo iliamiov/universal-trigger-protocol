@@ -1,0 +1,32 @@
+name: Universal Trigger Protocol CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Link local @universaltrigger workspace packages
+        run: |
+          mkdir -p node_modules/@universaltrigger
+          for d in packages/*/; do
+            name=$(basename "$d")
+            ln -sfn "../../packages/$name" "node_modules/@universaltrigger/$name"
+          done
+
+      - name: Build and test
+        run: npm test

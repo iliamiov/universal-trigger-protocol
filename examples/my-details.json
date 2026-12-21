@@ -1,0 +1,15 @@
+{
+  "full_name": "Alex Rivera",
+  "booking_reference": "HH4821",
+  "phone": "+1 555 010 0134",
+  "size": "10",
+  "email": "alex.k7q2@relay.example",
+  "shipping_address": {
+    "street_address": "12 Alder Street",
+    "extended_address": "Apt 4B",
+    "address_locality": "San Francisco",
+    "address_region": "CA",
+    "postal_code": "94107",
+    "address_country": "US"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@universaltrigger/shim",
+  "version": "0.1.0",
+  "description": "Universal Trigger Protocol concept: a small \"Open in my AI app\" sheet for web pages.",
+  "type": "module",
+  "license": "(MIT OR Apache-2.0)",
+  "keywords": [
+    "universaltrigger",
+    "qr",
+    "nfc",
+    "ai-agents"
+  ],
+  "files": [
+    "universaltrigger-shim.js",
+    "dist"
+  ],
+  "main": "./dist/universaltrigger-shim.js",
+  "exports": {
+    ".": "./dist/universaltrigger-shim.js"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "private": true
+}

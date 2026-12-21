@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "universaltrigger-metadata-0.1",
+  "title": "Universal Trigger Protocol issuer metadata",
+  "description": "Served at /.well-known/universaltrigger.json.",
+  "type": "object",
+  "required": [
+    "universaltrigger",
+    "issuer",
+    "keys"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "universaltrigger": {
+      "const": "0.1"
+    },
+    "issuer": {
+      "type": "string",
+      "pattern": "^https?://[^/?#@\\s]+$",
+      "maxLength": 255
+    },
+    "keys": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": [
+          "kty",
+          "crv",
+          "kid",
+          "x"
+        ],
+        "properties": {
+          "kty": {
+            "enum": [
+              "OKP",
+              "EC"
+            ]
+          },
+          "crv": {
+            "enum": [
+              "Ed25519",
+              "P-256"
+            ]
+          },
+          "kid": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "x": {
+            "type": "string"
+          },
+          "y": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "revoked"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "universaltrigger": "0.1",
+  "id": "tsk_example_table",
+  "issuer": "https://bluebird.example",
+  "issuer_name": "Bluebird Coffee",
+  "issued_at": 1797890000,
+  "expires_at": 1797890300,
+  "type": "order",
+  "title": "Order to your table",
+  "summary": "Opens the menu for your table.",
+  "place": "Table 4",
+  "asks": [],
+  "action": {
+    "type": "web"
+  },
+  "result_to": [
+    "person"
+  ],
+  "web_url": "https://bluebird.example/table"
+}

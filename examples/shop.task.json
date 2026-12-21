@@ -1,0 +1,24 @@
+{
+  "universaltrigger": "0.1",
+  "id": "tsk_example_shop",
+  "issuer": "https://solaris.example",
+  "issuer_name": "Solaris Running",
+  "issued_at": 1797890000,
+  "expires_at": 1797890300,
+  "type": "shop",
+  "title": "Order Trail Runner Pro",
+  "asks": [],
+  "action": {
+    "type": "ucp",
+    "items": [
+      {
+        "product_id": "trail-runner-pro",
+        "quantity": 1
+      }
+    ]
+  },
+  "result_to": [
+    "person"
+  ],
+  "web_url": "https://solaris.example/shop"
+}

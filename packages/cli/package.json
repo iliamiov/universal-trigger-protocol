@@ -1,0 +1,32 @@
+{
+  "name": "@universaltrigger/cli",
+  "version": "0.1.0",
+  "description": "Universal Trigger Protocol concept, draft 0.1: a command-line stand-in for a personal AI app.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "universaltrigger",
+    "qr",
+    "nfc",
+    "ai-agents"
+  ],
+  "files": [
+    "dist",
+    "src"
+  ],
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "universaltrigger": "./dist/index.js"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "private": true
+}

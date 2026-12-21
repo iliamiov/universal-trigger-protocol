@@ -1,0 +1,19 @@
+{
+  "universaltrigger": "0.1",
+  "issuer": "https://harborhotel.example",
+  "task_id": "tsk_example_checkin",
+  "status": "done",
+  "message": "You're checked in.",
+  "reference": "HH4821",
+  "details": [
+    {
+      "label": "Room",
+      "value": "1408"
+    },
+    {
+      "label": "Floor",
+      "value": "14"
+    }
+  ],
+  "finished_at": 1797890040
+}
