@@ -7,7 +7,7 @@
   "expires_at": 1797890300,
   "type": "charge",
   "title": "Start charging",
-  "summary": "$0.42 per kWh. Stops when your car is full or you unplug.",
+  "summary": "$0.42 per kWh. Stops when your car is full or you unplug. VoltGrid texts you to confirm before it charges your card.",
   "place": "Stall 6",
   "notice": "Starts high-voltage equipment. Plug in first.",
   "screen": {
@@ -18,7 +18,7 @@
     {
       "field": "loyalty_number",
       "label": "VoltGrid account",
-      "reason": "To charge the card on file",
+      "reason": "To find your account",
       "required": true
     }
   ],

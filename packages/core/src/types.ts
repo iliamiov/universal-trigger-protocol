@@ -8,6 +8,16 @@ export class TriggerError extends Error {
   }
 }
 
+/** The link opened a normal web page, not a task. `url` is where it ended up. */
+export class NotATaskError extends TriggerError {
+  readonly url: string;
+
+  constructor(url: string) {
+    super("ERR_NOT_A_TASK", "This link is a normal web page, not a task");
+    this.url = url;
+  }
+}
+
 export interface Money {
   amount: number;
   currency: string;

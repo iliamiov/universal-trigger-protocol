@@ -24,7 +24,7 @@
     {
       "field": "allergies",
       "label": "Allergies",
-      "reason": "So the dentist avoids them",
+      "reason": "So the dentist avoids them. Write \"None\" if you have none.",
       "required": true
     },
     {

@@ -195,6 +195,10 @@ export function verifyJws<T = unknown>(
   if ("jwk" in header || "jku" in header || "x5u" in header || "x5c" in header) {
     throw new TriggerError("ERR_FORBIDDEN_ALGORITHM", "Embedded untrusted key headers (jwk/jku/x5u/x5c) are forbidden");
   }
+  // RFC 7515: refuse a token that names critical headers we don't understand. We understand none.
+  if ("crit" in header) {
+    throw new TriggerError("ERR_INVALID_JWS", "Critical headers (crit) are not supported");
+  }
   const alg = header.alg;
   if (alg !== "EdDSA" && alg !== "ES256") {
     throw new TriggerError("ERR_FORBIDDEN_ALGORITHM", `Forbidden JWS algorithm: ${String(alg)}`);

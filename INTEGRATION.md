@@ -24,7 +24,8 @@ The servers accept connections from your own computer only, so a phone can read 
 1. **Publish your keys** at `/.well-known/universaltrigger.json`.
 2. **Serve a signed task** from one `https` link when the request accepts `application/universaltrigger-task+jwt`. Serve your normal page otherwise.
 3. **Accept the submission,** do the task and return a signed result.
-4. **Put that link on your triggers:** a QR code, an NFC tag, a button, or all three.
+4. **Check who it is** before you charge a saved card, change a booking or reveal anything personal. [A reference number isn't enough](spec/core.md#proving-who-someone-is).
+5. **Put that link on your triggers:** a QR code, an NFC tag, a button, or all three.
 
 ```ts
 import { signTask, verifyTask, signResult } from "@universaltrigger/core";
@@ -44,18 +45,23 @@ import { runTask } from "@universaltrigger/cli";
 const outcome = await runTask(link, {
   details,          // { full_name: "Alex Rivera", ... }
   knownIssuers,     // businesses this person has used before
-  approve,          // shows the sheet and returns { approved, optional }
-  fill,             // asks for anything missing
-  openUrl,          // for the fallback, and for bank checks
+  approve,          // shows the sheet, on the person's own device, and returns { approved, optional }
+  fill,             // asks for anything missing, showing which domain is asking
+  openUrl,          // opens a page the person has approved, or a bank check
   address,          // where orders are delivered, sent only after approval
-  chooseVariant,    // picks a size, color or any other option a shop's product has
+  chooseVariant,    // asks for a size, color or other option. The shop sees the answer at once
+  mayShareZip,      // asks whether this one shop may see the ZIP code
 }, {
   ucpAgentProfile,  // your app's hosted UCP profile
   paymentHandlers,  // the ways your app can pay, such as Google Pay
 });
 ```
 
-Build the sheet from the `Sheet` object it gives you. Don't let the AI model write any of it.
+Build the sheet from the `Sheet` object it gives you. Don't let the AI model write any of it, or press Confirm.
+
+An ordinary web link also reaches `approve`, with `opensPage` set and `domainConfirmed` false. Show where it goes, not a confirmed business.
+
+Keep shopping preferences, such as a size, apart from personal details. Pass only the preferences to `matchOptions`, because the shop chooses the names it matches.
 
 **To take real payments,** write a `PaymentHandler` for a provider that has a UCP handler. [`packages/cli/src/payment.ts`](packages/cli/src/payment.ts) has the interface and the mock one. List the same handlers in your UCP profile.
 

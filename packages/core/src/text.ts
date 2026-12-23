@@ -43,7 +43,27 @@ export const ISO_4217_EXPONENTS: Readonly<Record<string, number>> = Object.freez
   ZAR: 2,
 });
 
-const FORMAT_CHAR_RE = /\p{Cf}/u;
+const FORMAT_CHAR_RE = /[\p{Cf}\p{Zl}\p{Zp}]/u;
+/** Scripts that need joiners to be spelled correctly, such as Persian and Hindi. */
+const JOINING_SCRIPT_RE =
+  /[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Devanagari}\p{Script=Bengali}\p{Script=Gurmukhi}\p{Script=Gujarati}\p{Script=Oriya}\p{Script=Tamil}\p{Script=Telugu}\p{Script=Kannada}\p{Script=Malayalam}\p{Script=Sinhala}\p{Script=Khmer}\p{Script=Myanmar}\p{Script=Mongolian}]/u;
+const EMOJI_PART_RE = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\ufe0f]/u;
+/** Has something to see. The listed characters count as letters or symbols, but are drawn as blanks. */
+const VISIBLE_RE = /(?![\u115f\u1160\u2800\u3164\uffa0])[\p{L}\p{N}\p{P}\p{S}]/u;
+
+/** Joiners and emoji selectors are normal inside some words and emoji, and a way to hide things anywhere else. */
+function isLegitimateJoiner(chars: string[], i: number): boolean {
+  const [before, ch, after] = [chars[i - 1], chars[i], chars[i + 1]];
+  if (before === undefined) return false;
+  if (ch === "\ufe0f" && after === "\u20e3") return /[0-9#*]/.test(before); // Keycaps, such as 1 in a box.
+  if (ch === "\ufe0e" || ch === "\ufe0f") return /\p{Extended_Pictographic}/u.test(before);
+  if (after === undefined) return false;
+  if (ch !== "\u200c" && ch !== "\u200d") return false;
+  // Vowel marks belong to no script of their own, so look at the letter that carries them.
+  const letter = chars.slice(0, i).findLast((item) => !/\p{M}/u.test(item) || JOINING_SCRIPT_RE.test(item));
+  if (letter && JOINING_SCRIPT_RE.test(letter) && JOINING_SCRIPT_RE.test(after)) return true;
+  return ch === "\u200d" && EMOJI_PART_RE.test(before) && /\p{Extended_Pictographic}/u.test(after);
+}
 
 export function validateSafeString(
   str: string,
@@ -53,8 +73,10 @@ export function validateSafeString(
     return { ok: false, code: "ERR_UNSAFE_STRING", reason: "Value is not a string" };
   }
 
-  for (const ch of str) {
+  const chars = [...str];
+  for (const [i, ch] of chars.entries()) {
     const cp = ch.codePointAt(0)!;
+    if (isLegitimateJoiner(chars, i)) continue;
     // Plane-14 Unicode Tags (U+E0000–U+E007F)
     if (cp >= 0xe0000 && cp <= 0xe007f) {
       return {
@@ -101,6 +123,10 @@ export function validateSafeString(
         reason: `Forbidden Unicode format character U+${cp.toString(16).toUpperCase().padStart(4, "0")}`,
       };
     }
+  }
+
+  if (!VISIBLE_RE.test(str)) {
+    return { ok: false, code: "ERR_UNSAFE_STRING_BLANK", reason: "Text has nothing visible in it" };
   }
 
   const normalized = str.normalize("NFC");

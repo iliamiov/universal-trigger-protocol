@@ -1,6 +1,7 @@
 import { parseStrictJson, TriggerError, readLimited, safeFetch } from "@universaltrigger/core";
 import type { Task } from "@universaltrigger/core";
-import type { Person, ProductChoice } from "./client.ts";
+import { askerOf } from "./client.ts";
+import type { Asker, Person, ProductChoice } from "./client.ts";
 import { safeText } from "./ucp.ts";
 import type { UcpOptions } from "./ucp.ts";
 
@@ -35,7 +36,7 @@ function readProduct(product: Partial<Product> | undefined): Product | null {
   try {
     if (!product) return null; // An unknown product comes back without one.
     return {
-      title: safeText(product.title),
+      title: safeText(product.title, 300),
       options: (product.options ?? []).map((option) => ({
         name: safeText(option.name),
         values: option.values.map((value) => ({ ...value, label: safeText(value.label) })),
@@ -75,7 +76,7 @@ const isChosen = (chosen: Map<string, string>, option: SelectedOption) => chosen
 async function chooseVariant(
   endpoint: string,
   productId: string,
-  shop: string,
+  shop: Asker,
   person: Person,
   opts: UcpOptions,
 ): Promise<Omit<ResolvedItem, "quantity"> | "none" | "stopped"> {
@@ -178,7 +179,7 @@ export async function resolveItems(
       continue;
     }
     if (!shop.hasCatalog || !person.chooseVariant) return "none";
-    const variant = await chooseVariant(shop.endpoint, item.product_id, task.issuer_name, person, opts);
+    const variant = await chooseVariant(shop.endpoint, item.product_id, askerOf(task, person), person, opts);
     if (typeof variant === "string") return variant;
     items.push({ ...variant, quantity: item.quantity });
   }

@@ -5,7 +5,7 @@ import { matchOptions, mockPayHandler, runTask } from "@universaltrigger/cli";
 import type { Person, ProductChoice, Sheet } from "@universaltrigger/cli";
 import { hotel, mockPay, shop, startServer } from "@universaltrigger/demo";
 
-const ALEX = { full_name: "Alex Rivera", booking_reference: "hh4821", phone: "+1 555 010 0134" };
+const ALEX = { full_name: "Alex Rivera", booking_reference: "hv-4092", phone: "+1 555 010 0134" };
 const local = { allowLocalhost: true };
 
 function person(details: Record<string, string>, extra: Partial<Person> = {}) {
@@ -49,11 +49,11 @@ test("check-in runs from scan to result, on the phone and the screen", async () 
     const alex = person(ALEX);
     const outcome = await runTask(screen.link, alex.value, local);
     assert.equal(outcome.status, "done");
-    assert.deepEqual(outcome.details?.[0], { label: "Room", value: "1408" });
+    assert.deepEqual(outcome.details?.[0], { label: "Your key", value: "At the front desk, with your ID" });
     assert.equal(alex.sheets[0].matchCode, screen.matchCode);
     await screen.waitFor("opened");
     await screen.waitFor("done");
-    assert.doesNotMatch(screen.text(), /1408|Alex|HH4821/i, "the public screen must not show personal details");
+    assert.doesNotMatch(screen.text(), /Alex|HV-4092/i, "the public screen must not show personal details");
 
     await assert.rejects(runTask(screen.link, alex.value, local), { code: "ERR_TASK_FETCH" });
     const again = await openScreen(server.origin);
@@ -63,19 +63,32 @@ test("check-in runs from scan to result, on the phone and the screen", async () 
   }
 });
 
-test("a wrong name fails without saying why, and a cancel reaches the screen", async () => {
+test("a wrong name fails without saying why, and one phone can't end another's check-in", async () => {
   const server = await startServer(0, hotel);
   try {
     const wrong = await openScreen(server.origin);
     const outcome = await runTask(wrong.link, person({ ...ALEX, full_name: "Sam Lee" }).value, local);
     assert.equal(outcome.status, "failed");
     assert.match(outcome.message, /front desk/);
-    await wrong.waitFor("failed");
+    assert.doesNotMatch(wrong.text(), /failed/);
 
-    const cancelled = await openScreen(server.origin);
+    const open = async (link: string) => (await fetch(link, { headers: { Accept: TASK_MEDIA_TYPE } })).text();
+    const alexTask = await open(wrong.link);
     const no = person(ALEX, { approve: async () => ({ approved: false }) });
-    assert.equal((await runTask(cancelled.link, no.value, local)).status, "cancelled");
-    await cancelled.waitFor("cancelled");
+    assert.equal((await runTask(wrong.link, no.value, local)).status, "cancelled");
+    assert.notEqual(await open(wrong.link), alexTask, "each phone gets its own task");
+    const res = await fetch(`${server.origin}/checkin`, {
+      method: "POST",
+      headers: { "Idempotency-Key": "key-0000000000000009" },
+      body: JSON.stringify({ task: alexTask, decision: "approve", values: { full_name: ALEX.full_name, booking_reference: ALEX.booking_reference } }),
+    });
+    assert.equal(res.status, 200, "a stranger's failure and cancel didn't use up the code");
+    await wrong.waitFor("done");
+
+    const guessed = await openScreen(server.origin);
+    for (let i = 0; i < 5; i += 1) await runTask(guessed.link, person({ ...ALEX, booking_reference: `HV-000${i}` }).value, local);
+    await guessed.waitFor("failed");
+    await assert.rejects(runTask(guessed.link, person(ALEX).value, local), { code: "ERR_TASK_FETCH" });
   } finally {
     await server.close();
   }
@@ -211,6 +224,44 @@ test("Mock Pay: a token works once, and only for its own shop, checkout and amou
     assert.equal((await post("/charges", charge)).status, 201);
     assert.equal((await post("/charges", charge)).status, 402, "second use");
   });
+});
+
+test("shopping: two payments at once take one charge and place one order", async () => {
+  let charges = 0;
+  const pay = await startServer(0, () => {
+    const handler = mockPay();
+    return async (req, res) => {
+      if (req.path === "/charges") {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        res.on("finish", () => { if (res.statusCode === 201) charges += 1; });
+      }
+      return handler(req, res);
+    };
+  });
+  const server = await startServer(0, (origin) => shop(origin, { mockPayUrl: pay.origin }));
+  try {
+    const call = (method: string, path: string, key: string, body: object) =>
+      fetch(`${server.origin}/ucp/checkout-sessions${path}`, { method, headers: { "UCP-Agent": "p", "Idempotency-Key": key }, body: JSON.stringify(body) });
+    const { id } = (await (await call("POST", "", "k1", { line_items: [{ item: { id: "trail-runner-pro-10-slate" }, quantity: 1 }] })).json()) as { id: string };
+    await call("PUT", `/${id}`, "k2", { buyer: { email: "a@b.example" }, fulfillment: { methods: [{ destinations: [ADDRESS] }] } });
+    const payment = async () => {
+      const terms = { shop: server.origin, amount: 16095, currency: "USD", binding: { type: "dev.ucp.shopping.checkout", id } };
+      const { token } = (await (await fetch(`${pay.origin}/tokens`, { method: "POST", body: JSON.stringify(terms) })).json()) as { token: string };
+      return { payment: { instruments: [{ handler_id: "mock_pay_1", credential: { token } }] } };
+    };
+    const [first, second] = [await payment(), await payment()];
+    const [a, repeat, b] = await Promise.all([
+      call("POST", `/${id}/complete`, "c1", first),
+      call("POST", `/${id}/complete`, "c1", first),
+      call("POST", `/${id}/complete`, "c2", second),
+    ]);
+    const [order, same] = (await Promise.all([a.json(), repeat.json()])) as { order: { id: string } }[];
+    assert.ok(order.order.id);
+    assert.deepEqual([same.order.id, b.status, charges], [order.order.id, 409, 1]);
+  } finally {
+    await server.close();
+    await pay.close();
+  }
 });
 
 test("shopping: without a way to choose a variant, the shop's page opens", async () => {

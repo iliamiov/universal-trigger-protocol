@@ -1,18 +1,14 @@
 {
   "universaltrigger": "0.1",
-  "issuer": "https://harborhotel.example",
+  "issuer": "https://harborview.example",
   "task_id": "tsk_example_checkin",
   "status": "done",
   "message": "You're checked in.",
-  "reference": "HH4821",
+  "reference": "HV-4092",
   "details": [
     {
-      "label": "Room",
-      "value": "1408"
-    },
-    {
-      "label": "Floor",
-      "value": "14"
+      "label": "Your key",
+      "value": "At the front desk, with your ID"
     }
   ],
   "finished_at": 1797890040

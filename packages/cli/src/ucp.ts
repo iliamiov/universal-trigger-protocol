@@ -3,7 +3,7 @@ import { formatMoney, parseStrictJson, TriggerError, readLimited, safeFetch, val
 import type { Task } from "@universaltrigger/core";
 import { resolveItems } from "./catalog.ts";
 import type { ResolvedItem } from "./catalog.ts";
-import { baseSheet, needsNewApproval } from "./client.ts";
+import { askerOf, baseSheet, needsNewApproval, notShared, tellIfSent } from "./client.ts";
 import type { ClientOptions, Outcome, Person, Sheet } from "./client.ts";
 import { assertNoCardNumber } from "./payment.ts";
 import type { PaymentHandler } from "./payment.ts";
@@ -31,7 +31,8 @@ interface Checkout {
   id: string;
   status: string;
   currency: string;
-  line_items: { id: string; item: { id: string; title: string }; quantity: number }[];
+  /** A line with a `parent_id` is part of a bundle: it describes its parent and isn't bought separately. */
+  line_items: { id: string; item: { id: string; title: string }; quantity: number; parent_id?: string }[];
   totals: Total[];
   fulfillment?: { methods?: FulfillmentMethod[] };
   continue_url?: string;
@@ -47,6 +48,8 @@ const TOTAL_LABELS: Record<string, string> = {
   fee: "Fee",
 };
 const MAX_ROUNDS = 6;
+/** Shops allow longer product titles than the 120 characters used elsewhere. */
+const MAX_TITLE = 300;
 
 export function safeText(value: unknown, max = 120): string {
   const res = validateSafeString(value as string, max);
@@ -94,7 +97,7 @@ async function call(method: "GET" | "POST" | "PUT", url: string, body: unknown, 
 function readTotal(checkout: Checkout, items: ResolvedItem[]): number {
   const key = (id: string, quantity: number) => `${quantity} x ${id}`;
   const wanted = items.map((item) => key(item.id, item.quantity)).sort();
-  const got = (checkout.line_items ?? []).map((line) => key(line.item?.id, line.quantity)).sort();
+  const got = (checkout.line_items ?? []).filter((line) => !line.parent_id).map((line) => key(line.item?.id, line.quantity)).sort();
   if (JSON.stringify(wanted) !== JSON.stringify(got)) {
     throw new TriggerError("ERR_CHECKOUT_MISMATCH", "The shop's checkout has different items from the ones you asked for");
   }
@@ -114,7 +117,11 @@ interface Purchase {
   sessionUrl: string;
 }
 
-function checkoutSheet(checkout: Checkout, { items, task, person }: Purchase, payment: Partial<Sheet> & { paidWith: string }): Sheet {
+/** The name can be saved under either field, and the address covers the ZIP code. */
+const sharedFields = (shares: Sheet["shares"] = []) =>
+  shares.flatMap(({ field }) => (field === "postal_address" ? [field, "postal_code"] : /_name$/.test(field) ? ["full_name", "recipient_name"] : [field]));
+
+function checkoutSheet(checkout: Checkout, { items, task, person, opts }: Purchase, payment: Partial<Sheet> & { paidWith: string }): Sheet {
   const { currency } = checkout;
   const { paidWith, ...rest } = payment;
   const amount = readTotal(checkout, items);
@@ -122,9 +129,13 @@ function checkoutSheet(checkout: Checkout, { items, task, person }: Purchase, pa
   const options = (id: string) => items.find((item) => item.id === id)?.options.map((text) => ` · ${text}`).join("") ?? "";
   return {
     ...baseSheet(task, person),
+    notShared: notShared(person, sharedFields(rest.shares), true, opts),
     ...rest,
     lines: [
-      ...checkout.line_items.map((line) => ({ label: `${line.quantity} x ${safeText(line.item.title)}${options(line.item.id)}`, amount: "" })),
+      ...checkout.line_items.map((line) => ({
+        label: `${line.parent_id ? "Includes " : ""}${line.quantity} x ${safeText(line.item.title, MAX_TITLE)}${options(line.item.id)}`,
+        amount: "",
+      })),
       ...checkout.totals
         .filter((entry) => entry.type !== "total")
         .map((entry) => ({
@@ -177,6 +188,24 @@ async function finishOnShopPage(checkout: Checkout, approved: Sheet, purchase: P
   if (latest.status === "canceled") return CANCELLED;
   if (latest.status === "completed") return orderPlaced(latest, approved, purchase);
   return { status: "handed_off", message: "Finish paying on the shop's page.", url };
+}
+
+/**
+ * Asks before leaving the app for a page the person hasn't seen on a sheet. The shop picks this address, and it can be
+ * on any domain.
+ */
+async function mayOpen(checkout: Checkout, why: string, { task, person, opts }: Purchase): Promise<boolean> {
+  const { href } = validateFetchUrl(checkout.continue_url as string, opts);
+  return (await person.approve({ ...baseSheet(task, person), opensPage: { url: href, why } })).approved;
+}
+
+const DETAILS_SENT = "The shop already has your order details.";
+
+/** From in-app payment to the shop's page. Used only when it's clear that nothing has been paid. */
+async function switchToShopPage(checkout: Checkout, approved: Sheet, purchase: Purchase): Promise<Outcome> {
+  const why = "Your order couldn't be finished in this app. Nothing has been paid. You can finish it on this page.";
+  if (checkout.continue_url && !(await mayOpen(checkout, why, purchase))) return decline(purchase, `Nothing was bought. ${DETAILS_SENT}`);
+  return finishOnShopPage(checkout, approved, purchase);
 }
 
 async function decline({ opts, sessionUrl }: Purchase, message: string): Promise<Outcome> {
@@ -247,7 +276,7 @@ function deliveryFor(checkout: Checkout, person: Person): Delivery | null {
 async function sendDetails(first: Checkout, delivery: Delivery, { opts, sessionUrl }: Purchase): Promise<Checkout> {
   const body = (checkout: Checkout, methods?: object[]) => ({
     buyer: delivery.buyer,
-    line_items: checkout.line_items.map(({ id, item, quantity }) => ({ id, item: { id: item.id }, quantity })),
+    line_items: checkout.line_items.filter((line) => !line.parent_id).map(({ id, item, quantity }) => ({ id, item: { id: item.id }, quantity })),
     ...(methods ? { fulfillment: { methods } } : {}),
   });
   if (!delivery.destination) return call("PUT", sessionUrl, body(first), opts);
@@ -280,59 +309,84 @@ async function sendDetails(first: Checkout, delivery: Delivery, { opts, sessionU
   ]), opts);
 }
 
+/** Reads the checkout a few times, waiting longer each time, until its status moves on. Null if no read worked. */
+async function settle(before: string, { opts, sessionUrl }: Purchase): Promise<Checkout | null> {
+  let latest: Checkout | null = null;
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, (opts.pollMs ?? 2000) * 2 ** i));
+    latest = (await call("GET", sessionUrl, null, opts).catch(() => null)) ?? latest;
+    if (latest && latest.status !== before) break;
+  }
+  return latest;
+}
+
+/** Answers that mean "busy" or "already working on it", not "no". */
+const NOT_A_REFUSAL = [408, 409, 425, 429];
+
 /**
- * Places the order. Once this request is sent, any error leaves it unclear whether the shop took it, so UCP says
- * to read the checkout first, and to repeat only the identical request with the same key. Null means still unclear.
+ * Places the order. Once this request is sent, a missing answer leaves it unclear whether the shop took it, so UCP
+ * says to read the checkout first, and to repeat only the identical request with the same key. Null means it's still
+ * unclear. The person must then not be sent anywhere to pay, because the first request may still be going through.
  */
-async function complete(checkout: Checkout, payment: object, { opts, sessionUrl }: Purchase): Promise<Checkout | null> {
+async function complete(checkout: Checkout, payment: object, purchase: Purchase): Promise<Checkout | null> {
+  const { opts, sessionUrl } = purchase;
   const key = crypto.randomUUID();
-  let refused = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       return await call("POST", `${sessionUrl}/complete`, { payment }, opts, key);
     } catch (err) {
-      refused = err instanceof UcpHttpError && err.status < 500;
+      // Only a plain "no" to the very first request proves that nothing is under way.
+      if (attempt === 0 && err instanceof UcpHttpError && err.status < 500 && !NOT_A_REFUSAL.includes(err.status)) {
+        return call("GET", sessionUrl, null, opts).catch(() => checkout);
+      }
     }
-    for (let i = 0; i < 3; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, opts.pollMs ?? 2000));
-      const latest = await call("GET", sessionUrl, null, opts).catch(() => null);
-      if (!latest) continue;
-      if (latest.status !== checkout.status || refused) return latest;
-      break;
-    }
-    if (refused) return null;
+    const latest = await settle(checkout.status, purchase);
+    if (latest && latest.status !== checkout.status) return latest;
   }
   return null;
 }
 
 /** The main path: one approval on the sheet places the order and pays, without leaving the app. */
-async function payInApp(first: Checkout, handler: PaymentHandler, delivery: Delivery, purchase: Purchase): Promise<Outcome> {
+const payInApp = (first: Checkout, handler: PaymentHandler, delivery: Delivery, purchase: Purchase): Promise<Outcome> =>
+  tellIfSent(purchase.task.issuer_name, (sent) => payRounds(first, handler, delivery, purchase, sent));
+
+async function payRounds(
+  first: Checkout,
+  handler: PaymentHandler,
+  delivery: Delivery,
+  purchase: Purchase,
+  sent: { details: boolean },
+): Promise<Outcome> {
   const { task, person } = purchase;
   let checkout = first;
   let approved: Sheet | null = null;
-  let detailsSent = false;
+  const cancelled = (): Outcome => (sent.details ? { ...CANCELLED, message: `${CANCELLED.message} ${DETAILS_SENT}` } : CANCELLED);
 
   for (let round = 0; round < MAX_ROUNDS; round += 1) {
-    if (checkout.status === "canceled") return CANCELLED;
+    if (checkout.status === "canceled") return cancelled();
     const sheet = checkoutSheet(checkout, purchase, { paidWith: handler.label, shares: delivery.shares, placesOrder: true });
     if (!approved || needsNewApproval(approved, sheet)) {
       if (!(await person.approve(sheet)).approved) {
-        return decline(purchase, detailsSent ? "Nothing was bought. The shop already has your order details." : "Nothing was bought.");
+        return decline(purchase, sent.details ? `Nothing was bought. ${DETAILS_SENT}` : "Nothing was bought.");
       }
       approved = sheet;
     }
-    if (!detailsSent) {
-      checkout = await sendDetails(checkout, delivery, purchase);
-      detailsSent = true;
+    if (!sent.details) {
+      sent.details = true;
+      try {
+        checkout = await sendDetails(checkout, delivery, purchase);
+      } catch {
+        return { status: "failed", message: "Nothing was bought, because the shop didn't accept your details. It may already have them." };
+      }
       continue; // The final address can change tax and delivery, so the price is compared again.
     }
     const offered = checkout.ucp?.payment_handlers?.[handler.name]?.[0];
-    if (checkout.status !== "ready_for_complete" || !offered) return finishOnShopPage(checkout, approved, purchase);
+    if (checkout.status !== "ready_for_complete" || !offered) return switchToShopPage(checkout, approved, purchase);
 
     const { amount, currency } = sheet.price as { amount: number; currency: string };
     const instrument = await handler.pay({ shop: task.issuer, checkoutId: checkout.id, amount, currency, config: offered.config }).catch(() => null);
-    if (instrument === null) return finishOnShopPage(checkout, approved, purchase); // The provider can't be reached.
-    if (!instrument) return decline(purchase, "The payment wasn't approved, so nothing was bought.");
+    if (instrument === null) return switchToShopPage(checkout, approved, purchase); // The provider can't be reached.
+    if (!instrument) return decline(purchase, `The payment wasn't approved, so nothing was bought. ${DETAILS_SENT}`);
     assertNoCardNumber(instrument);
 
     const unclear: Outcome = {
@@ -348,43 +402,72 @@ async function payInApp(first: Checkout, handler: PaymentHandler, delivery: Deli
     if (checkout.status === "complete_in_progress") return unclear;
     if (checkout.status === "requires_escalation" && checkout.continue_url) {
       // For example, the bank wants to check it's really them. Afterwards the shop may ask for the payment again.
+      const why = "Your order isn't finished yet. The shop or your bank needs you to do something on this page.";
+      if (!(await mayOpen(checkout, why, purchase))) {
+        const stopped = await call("POST", `${purchase.sessionUrl}/cancel`, null, purchase.opts).catch(() => null);
+        return stopped?.status === "canceled" ? cancelled() : unclear;
+      }
       await person.openUrl(validateFetchUrl(checkout.continue_url, purchase.opts).href);
       checkout = await poll(checkout, (status) => status !== "requires_escalation" && status !== "complete_in_progress", purchase);
       if (checkout.status === "completed") return orderPlaced(checkout, approved, purchase);
       if (checkout.status === "ready_for_complete") continue;
-      if (checkout.status === "canceled") return CANCELLED;
+      if (checkout.status === "canceled") return cancelled();
       return { status: "handed_off", message: "Finish the order on the shop's page.", url: checkout.continue_url };
     }
-    if (checkout.status === "canceled") return CANCELLED;
-    const next = checkoutSheet(checkout, purchase, { paidWith: handler.label, shares: delivery.shares, placesOrder: true });
+    if (checkout.status === "canceled") return cancelled();
+    let next: Sheet;
+    try {
+      next = checkoutSheet(checkout, purchase, { paidWith: handler.label, shares: delivery.shares, placesOrder: true });
+    } catch {
+      return unclear; // The payment request went out, and the answer makes no sense.
+    }
     // Same terms but no order, so the payment itself didn't go through.
-    if (!needsNewApproval(approved, next)) return finishOnShopPage(checkout, approved, purchase);
+    if (!needsNewApproval(approved, next)) return switchToShopPage(checkout, approved, purchase);
   }
   throw new TriggerError("ERR_TOO_MANY_CHANGES", "The order kept changing, so nothing was bought");
 }
 
-/** Buys through the shop's UCP checkout. Returns null when the shop has none this client can use. */
-export async function runUcpCheckout(task: Task, person: Person, opts: UcpOptions): Promise<Outcome | null> {
-  if (task.action.type !== "ucp") return null;
+type Prepared =
+  | { purchase: Purchase; checkout: Checkout; handler?: PaymentHandler; delivery: Delivery | null }
+  | { stopped: true };
+
+/** Everything up to the first sheet. Sends the shop nothing but the items, the chosen options and an allowed ZIP code. */
+async function prepare(task: Task, person: Person, opts: UcpOptions): Promise<Prepared | null> {
   const shop = await findShop(task.issuer, opts);
   if (!shop) return null;
   const { endpoint } = shop;
   const items = await resolveItems(task, shop, person, opts);
   if (items === "none") return null;
-  if (items === "stopped") return { status: "cancelled", message: "Nothing was bought." };
+  if (items === "stopped") return { stopped: true };
 
   const zip = person.address?.postal_code ?? person.details.postal_code;
-  const shareZip = Boolean(zip) && (await person.mayShareZip?.(task.issuer_name)) === true;
+  const shareZip = Boolean(zip) && (await person.mayShareZip?.(askerOf(task, person))) === true;
   const body = {
     line_items: items.map(({ id, quantity }) => ({ item: { id }, quantity })),
     ...(shareZip ? { context: { postal_code: zip } } : {}),
   };
   const checkout = await call("POST", `${endpoint}/checkout-sessions`, body, opts);
   const purchase: Purchase = { task, person, opts, items, sessionUrl: `${endpoint}/checkout-sessions/${encodeURIComponent(checkout.id)}` };
+  checkoutSheet(checkout, purchase, { paidWith: "" }); // Fails here, before anyone approves, if it can't be shown safely.
 
   // The shop filters its handlers for this order, so the list in the checkout counts, not the one in its profile.
   const handler = opts.paymentHandlers?.find((item) => checkout.ucp?.payment_handlers?.[item.name]?.length);
-  const delivery = deliveryFor(checkout, person);
+  return { purchase, checkout, handler, delivery: deliveryFor(checkout, person) };
+}
+
+/** Buys through the shop's UCP checkout. Returns null when this client can't, so the shop's own page should open. */
+export async function runUcpCheckout(task: Task, person: Person, opts: UcpOptions): Promise<Outcome | null> {
+  let ready: Prepared | null;
+  try {
+    ready = await prepare(task, person, opts);
+  } catch (err) {
+    // A wrong pick is this app's own mistake. Anything else is the shop's, and its page may still work.
+    if (err instanceof TriggerError && err.code === "ERR_INVALID_CHOICE") throw err;
+    return null;
+  }
+  if (!ready) return null;
+  if ("stopped" in ready) return { status: "cancelled", message: "Nothing was bought." };
+  const { purchase, checkout, handler, delivery } = ready;
   if (handler && delivery && checkout.status !== "requires_escalation") return payInApp(checkout, handler, delivery, purchase);
   return checkout.continue_url ? payOnShopPage(checkout, purchase) : null;
 }

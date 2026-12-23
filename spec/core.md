@@ -33,7 +33,8 @@ Any other trigger works too, as long as it can carry a web link. The rules are t
 
 - The link must use `https`. It must not contain personal details, because codes and tags are public.
 - **An app must treat every trigger the same.** A tap is no more trustworthy than a scan: only the signature and domain count.
-- An app must not act on a trigger alone. The person always approves first.
+- An app must not act on a trigger alone. The person always approves first, even when the app would only open a web page.
+- If the link turns out to be an ordinary web page, the app offers to open it. It must not say the domain is confirmed, because nobody signed the page.
 - A printed code or fixed tag can stay in place for years, because each use fetches a new task. For a charger or kiosk, the business matches the link to whatever is happening there now.
 - An app may follow up to two redirects, so short links work. It must check each address before opening it, and must refuse private and local ones. All other requests must refuse redirects.
 
@@ -47,14 +48,14 @@ The task is a signed JWT (compact JWS) with type `universaltrigger-task+jwt`, si
 {
   "universaltrigger": "0.1",
   "id": "tsk_example_checkin",
-  "issuer": "https://harborhotel.example",
-  "issuer_name": "Harbor Hotel",
+  "issuer": "https://harborview.example",
+  "issuer_name": "Harborview Hotel",
   "issued_at": 1797890000,
   "expires_at": 1797890300,
   "type": "checkin",
   "title": "Check in",
-  "summary": "Finds your booking and gives you your room.",
-  "place": "Lobby screen 1",
+  "summary": "Finds your booking and checks you in.",
+  "place": "Harborview Hotel, San Francisco",
   "screen": {
     "session": "ses_example_01",
     "match_code": "47"
@@ -84,13 +85,13 @@ The task is a signed JWT (compact JWS) with type `universaltrigger-task+jwt`, si
   },
   "action": {
     "type": "submit",
-    "url": "https://harborhotel.example/checkin"
+    "url": "https://harborview.example/checkin"
   },
   "result_to": [
     "person",
     "screen"
   ],
-  "web_url": "https://harborhotel.example/checkin"
+  "web_url": "https://harborview.example/checkin"
 }
 ```
 
@@ -108,7 +109,7 @@ Rules the schema can't express:
 - **`ucp`** buys items through the business's UCP checkout.
 - **`web`** opens `web_url`. Use it for tasks with a lot to browse, such as a menu.
 
-Only `submit` tasks may have `asks` or a `cost`.
+Only `submit` tasks may have `asks` or a `cost`, and every `submit` task must state its cost, even when it is `free`.
 
 ### What the business asks for
 
@@ -117,11 +118,25 @@ Each entry in `asks` names one detail, why it's needed and whether it's required
 - The app may fill in known fields, such as `full_name`, from what the person has saved.
 - `custom:` fields hold the business's own questions. The app must ask the person and must never fill them in itself.
 - When `options` is present, the value must be one of them.
+- **A task must not ask for secrets:** card numbers, passwords, PINs, one-time codes or government ID numbers. An app should refuse a task that does, and must not send a card number typed into a `custom:` question. No filter catches every wording, so the sheet must also mark these questions as the business's own.
+- The saved details belong to one person. If the task is for someone else, such as a child, the app must ask instead of filling them in.
 - Marketing consent must not be an ask, including a `custom:` one.
 
 ### Cost
 
 `free`, `exact` or `up_to`. Use `up_to` when the final amount isn't known yet, such as EV charging. The business must not charge more than the amount shown. A task never carries card numbers: `paid_with` says how the business will charge, such as a card it already has on file.
+
+## Proving who someone is
+
+**UTP doesn't prove who the person is.** The business gets details that someone approved, and anyone who knows those details could have sent them. A name, booking reference or account number is often printed on a letter or in an email.
+
+So **a business must not rely on these details alone** to charge a saved card, change a booking, or reveal anything personal such as a room number. It must also check something only the right person has. For example:
+
+- Confirming through a phone number or email it already has on file.
+- A personal link it sent there, which expires and works once.
+- Someone checking ID at the desk.
+
+This draft doesn't define how. The examples show one approach each: the hotel hands over the key against ID, the charger company texts the account holder, and the airline's link was sent to the phone on the booking.
 
 ## Keys
 
@@ -130,7 +145,7 @@ The business publishes its keys at `/.well-known/universaltrigger.json`, on the 
 ```json metadata
 {
   "universaltrigger": "0.1",
-  "issuer": "https://harborhotel.example",
+  "issuer": "https://harborview.example",
   "keys": [
     { "kty": "OKP", "crv": "Ed25519", "kid": "2026-12", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" }
   ]
@@ -143,21 +158,28 @@ To revoke a key, remove it or set `"status": "revoked"`.
 
 The app must build the sheet in code from the checked fields. An AI model must not write or change any of it.
 
+**The approval must happen on the person's own device, where the AI agent can't reach it,** such as behind Face ID. This matters most for agents that run in the cloud or control a browser: they may prepare a task, but must not be able to press Confirm.
+
 The sheet must show:
 
 - The business name, its domain and **"Domain confirmed"**. This means the domain signed the task. It doesn't mean the business is honest.
-- A warning the first time the person uses that domain.
+- A warning the first time the person uses that domain. It says that the business chose its own name and only the domain is confirmed.
 - The task, the place and any notice.
-- Each detail that will be shared, with its value and reason.
+- Each detail that will be shared, with its value and reason. For a standard field the app uses its own name, such as "Email", not the business's `label`. A `custom:` question is marked as the business's own words.
 - Optional details, switched off, with the value and reason. If the app doesn't have the value, it asks for it only after the person chooses to share it.
-- The price, or "Up to" and the limit.
+- Details the app holds that this task doesn't get, as "Not shared".
+- The price, "Up to" and the limit, or that there is no charge.
 - The match code, when a screen is waiting.
+
+If the app has to ask the person something before the sheet, it must first show which domain is asking.
 
 **Confirm and Cancel must be the same size.** Confirm may be darker. Nothing may be approved without the person's action.
 
 ### Asking again
 
 If the terms change after approval, the business answers `409` with a new task. The app must ask again if the price goes up. It must also ask again if anything else on the sheet changes, such as a new detail being requested or an item being renamed. A lower price alone needs no new approval.
+
+If the person then cancels, the app must not say that nothing was shared, because the first submission already went out.
 
 ## The submission
 
@@ -167,14 +189,14 @@ If the terms change after approval, the business answers `409` with a new task. 
   "decision": "approve",
   "values": {
     "full_name": "Alex Rivera",
-    "booking_reference": "HH4821"
+    "booking_reference": "HV-4092"
   }
 }
 ```
 
-The app sends it to `action.url` with an `Idempotency-Key` header. If the connection drops, it may retry with the same key. If there's still no answer, it must tell the person it doesn't know whether the task went through.
+The app sends it to `action.url` with an `Idempotency-Key` header. **Once an approval has been sent, only a clear answer settles it.** That means a valid result, a `409` with a new task, or a refusal (`4xx`) of the first request. After anything else, such as a dropped connection, a server error or a result that doesn't verify, the app may repeat the request once with the same key. If that doesn't settle it, the app must say it doesn't know whether the task went through.
 
-The business must check its own signature on `task`, refuse details it didn't ask for, and accept each screen session once. If the person cancels, the app sends `"decision": "cancel"` with no values.
+The business must check its own signature on `task` and refuse details it didn't ask for. If the person cancels, the app sends `"decision": "cancel"` with no values.
 
 ## The result
 
@@ -183,19 +205,15 @@ The result is a signed JWT with type `universaltrigger-result+jwt`. The app must
 ```json result
 {
   "universaltrigger": "0.1",
-  "issuer": "https://harborhotel.example",
+  "issuer": "https://harborview.example",
   "task_id": "tsk_example_checkin",
   "status": "done",
   "message": "You're checked in.",
-  "reference": "HH4821",
+  "reference": "HV-4092",
   "details": [
     {
-      "label": "Room",
-      "value": "1408"
-    },
-    {
-      "label": "Floor",
-      "value": "14"
+      "label": "Your key",
+      "value": "At the front desk, with your ID"
     }
   ],
   "finished_at": 1797890040
@@ -210,6 +228,7 @@ A kiosk or desk screen starts a new session for each person. The business links 
 
 - The screen must never show personal details. "You're checked in" is fine; a name or room number isn't.
 - The trigger must not reveal anything that lets someone read the screen's feed.
+- Each phone that opens the code gets its own task. The first success ends the session. A cancel or failure on one phone must not end it for anyone else, because a stranger can scan the same code. The business limits how many failures one session allows.
 - The match code appears on both the screen and the sheet, so a person can notice a fake code or tag placed over the real one.
 
 ## Contact details
@@ -225,12 +244,17 @@ A kiosk or desk screen starts a new session for each person. The business links 
 - **Only QR codes and plain links have been tried,** and only in the local demo. NFC tags and product barcodes should work the same way, but nobody has tested them.
 - **Codes and tags can be copied.** Someone can open the link again from elsewhere, so using a trigger doesn't prove the person is there.
 - **The match code doesn't prove someone is nearby.** A photo or video call can show it to someone else.
-- **A lookalike domain can still sign.** The first-time warning helps, but doesn't prevent it.
+- **A real code can be moved.** Someone could stick stall 7's code on stall 6, and its signature would still be valid. The place and match code on the sheet are the only defence.
+- **A lookalike domain can still sign,** and any site can call itself "Bank of America". The first-time warning helps, but doesn't prevent it.
+- **Businesses that share a domain can't be told apart,** such as many hotels on one booking platform's site. Each needs its own domain or subdomain.
+- **The format can't grow yet.** Apps refuse unknown fields, so adding one breaks older apps. A later draft needs a way to negotiate versions.
+- **Health details need more than this.** The dentist example has no privacy notice, consent or signature. Get legal advice before using it for real.
 - **Private-network checks read the address only.** A real app must also check the IP address a name resolves to.
 - **There is no offline mode.** Tasks need a connection.
 
 ## Open questions
 
+- How should a business learn that a person has proved who they are, in a way every app supports?
 - How should long tasks report progress, such as a car that charges for 40 minutes?
 - How could a business check identity documents, such as a driver's license?
 - Should UCP carry table or kiosk context, so ordering could use it too?

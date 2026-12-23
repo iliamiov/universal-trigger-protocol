@@ -38,7 +38,7 @@ interface Call {
 type Answer = Record<string, unknown> | Response | Error;
 
 /** A shop whose checkout changes as each step says. Steps run in order; the last answer is also what a GET returns. */
-function shop(steps: { create?: object; put?: object[]; complete?: Answer[]; get?: Answer[]; onPage?: object }) {
+function shop(steps: { create?: object; put?: (object | Response)[]; complete?: Answer[]; get?: Answer[]; onPage?: object }) {
   const calls: Call[] = [];
   const puts = [...(steps.put ?? [{}])];
   const completes = [...(steps.complete ?? [ORDER])];
@@ -77,7 +77,10 @@ function shop(steps: { create?: object; put?: object[]; complete?: Answer[]; get
     const path = url.slice(`${ORIGIN}/ucp/checkout-sessions`.length).replace("/chk_1", "");
     const method = init.method as string;
     calls.push({ method, path, body: init.body ? JSON.parse(init.body as string) : undefined, key: new Headers(init.headers).get("Idempotency-Key") });
-    if (method === "PUT") return reply({ status: "ready_for_complete", ...puts.shift() });
+    if (method === "PUT") {
+      const next = puts.shift() ?? {};
+      return reply(next instanceof Response ? next : { status: "ready_for_complete", ...next });
+    }
     if (path === "/complete") return reply(completes.shift() ?? new Response("", { status: 500 }));
     if (path === "/cancel") return reply({ status: "canceled" });
     return reply(method === "GET" ? (gets.shift() ?? {}) : {});
@@ -204,11 +207,11 @@ test("without a shared payment method or the needed details, the person pays on 
 test("a bank check opens the shop's page, then the order finishes", async () => {
   const check = { status: "requires_escalation", continue_url: PAGE };
   const finished = setup({ complete: [check], onPage: ORDER });
-  assert.deepEqual([(await finished.run()).status, finished.opened, finished.sheets.length], ["done", [PAGE], 1]);
+  assert.deepEqual([(await finished.run()).status, finished.opened, finished.sheets.map((sheet) => sheet.opensPage?.url)], ["done", [PAGE], [undefined, PAGE]]);
 
   // Some shops go back to waiting for payment after the check.
   const again = setup({ complete: [check, ORDER], onPage: { status: "ready_for_complete" } });
-  assert.deepEqual([(await again.run()).status, again.site.sent("/complete").length, again.sheets.length], ["done", 2, 1]);
+  assert.deepEqual([(await again.run()).status, again.site.sent("/complete").length, again.sheets.length], ["done", 2, 2]);
 });
 
 test("a lost answer never causes a second order", async () => {
@@ -227,6 +230,39 @@ test("a lost answer never causes a second order", async () => {
   assert.match(outcome.message, /before trying again/);
 });
 
+test("while an order may be going through, the person is never sent to pay again", async () => {
+  const lost = new TypeError("socket closed");
+  const busy = () => new Response("", { status: 409 });
+  const cases: [string, Parameters<typeof shop>[0], string, number][] = [
+    ["lost, then busy, never settles", { complete: [lost, busy()] }, "unknown", 2],
+    ["busy at once, never settles", { complete: [busy(), busy()] }, "unknown", 2],
+    ["busy, then the order appears", { complete: [busy()], get: [{}, ORDER] }, "done", 1],
+    ["lost, busy, then the order appears", { complete: [lost, busy()], get: [{}, {}, {}, {}, ORDER] }, "done", 2],
+    ["lost, then refused", { complete: [lost, new Response("", { status: 400 })] }, "unknown", 2],
+  ];
+  for (const [name, steps, status, sent] of cases) {
+    const t = setup(steps);
+    assert.deepEqual([(await t.run()).status, t.opened, t.site.sent("/complete").length, t.payments.length], [status, [], sent, 1], name);
+  }
+});
+
+test("a shop that fails before approval leads to its page, and one that refuses the details is reported", async () => {
+  const title = (text: string) => ({ line_items: [{ id: "li_1", item: { id: "shoe", title: text }, quantity: 1 }] });
+  for (const create of [title("Shoe\u202e"), title("x".repeat(301)), { totals: [] }]) {
+    const t = setup({ create });
+    assert.deepEqual([(await t.run()).status, t.opened, t.site.calls.length], ["handed_off", [`${ORIGIN}/ad`], 1]);
+  }
+  const bundle = { line_items: [...title("Kit \u2764\ufe0f").line_items, { id: "li_2", parent_id: "li_1", item: { id: "sock", title: "Socks" }, quantity: 2 }] };
+  const kit = setup({ create: bundle });
+  assert.equal((await kit.run()).status, "done");
+  assert.deepEqual(kit.sheets[0].lines.slice(0, 2).map((line) => line.label), ["1 x Kit \u2764\ufe0f", "Includes 2 x Socks"]);
+
+  const refused = setup({ put: [new Response("", { status: 422 })] });
+  const outcome = await refused.run();
+  assert.deepEqual([outcome.status, refused.payments.length], ["failed", 0]);
+  assert.match(outcome.message, /may already have them/);
+});
+
 test("a shop that takes time to process is waited for, then reported as unconfirmed", async () => {
   const slow = setup({ complete: [{ status: "complete_in_progress" }], get: [{}, ORDER] });
   assert.equal((await slow.run()).status, "done");
@@ -236,13 +272,38 @@ test("a shop that takes time to process is waited for, then reported as unconfir
 
 test("a declined card, a refused wallet and an unreachable provider", async () => {
   const declined = setup({ complete: [{ status: "ready_for_complete" }], onPage: ORDER });
-  assert.deepEqual([(await declined.run()).status, declined.opened, declined.sheets.length], ["done", [PAGE], 1]);
+  assert.deepEqual([(await declined.run()).status, declined.opened, declined.sheets[1].opensPage?.url], ["done", [PAGE], PAGE]);
   const refused = setup({ complete: [new Response("", { status: 400 })], onPage: ORDER });
   assert.deepEqual([(await refused.run()).status, refused.opened, refused.site.sent("/complete").length], ["done", [PAGE], 1]);
   const wallet = setup({}, { pay: async () => undefined });
-  assert.deepEqual([(await wallet.run()).status, wallet.site.sent("/complete").length], ["cancelled", 0]);
+  const outcome = await wallet.run();
+  assert.deepEqual([outcome.status, wallet.site.sent("/complete").length], ["cancelled", 0]);
+  assert.match(outcome.message, /shop already has your order details/);
   const offline = setup({ onPage: ORDER }, { pay: async () => { throw new TypeError("offline"); } });
   assert.deepEqual([(await offline.run()).status, offline.opened], ["done", [PAGE]]);
+});
+
+test("no page opens unless the person has seen its address and agreed", async () => {
+  const evil = "https://bank-login.example/verify";
+  const cases: [string, Parameters<typeof shop>[0], PaymentHandler["pay"] | undefined][] = [
+    ["bank check", { complete: [{ status: "requires_escalation", continue_url: evil }] }, undefined],
+    ["declined card", { complete: [{ status: "ready_for_complete", continue_url: evil }] }, undefined],
+    ["provider offline", { put: [{ continue_url: evil }] }, async () => { throw new TypeError("offline"); }],
+  ];
+  for (const [name, steps, pay] of cases) {
+    const t = setup(steps, { answers: [true, false], ...(pay ? { pay } : {}) });
+    const outcome = await t.run();
+    assert.deepEqual([t.opened, t.sheets.length, t.sheets[1].opensPage?.url], [[], 2, evil], name);
+    assert.ok(["cancelled", "unknown"].includes(outcome.status), name);
+    if (outcome.status === "cancelled") assert.match(outcome.message, /already has your order details/, name);
+  }
+});
+
+test("errors after the shop has the details say so", async () => {
+  const t = setup({ put: [{ totals: [] }] });
+  await assert.rejects(t.run(), /already has the details you approved/);
+  const odd = await setup({ complete: [{ status: "ready_for_complete", totals: [] }] }).run();
+  assert.equal(odd.status, "unknown", "payment was sent, and the answer makes no sense");
 });
 
 test("a card number is never sent to a shop", async () => {

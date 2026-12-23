@@ -5,7 +5,7 @@ import test from "node:test";
 import * as core from "@universaltrigger/core";
 import type { Result, Task } from "@universaltrigger/core";
 
-const ORIGIN = "https://harborhotel.example";
+const ORIGIN = "https://harborview.example";
 const now = Math.floor(Date.now() / 1000);
 const { publicJwk, privateKey } = core.generateEd25519Keypair("k1");
 const exampleDir = new URL("../../../examples/", import.meta.url);
@@ -86,6 +86,37 @@ test("rejects changed, unsigned and revoked signatures", () => {
   assert.throws(() => core.verifyTask(signed, [], ORIGIN), code("ERR_UNKNOWN_KEY"));
 });
 
+test("refuses critical headers it doesn't understand", () => {
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const input = `${encode({ alg: "EdDSA", typ: "universaltrigger-task+jwt", kid: "k1", crit: ["exp"], exp: 1 })}.${encode(task())}`;
+  const signed = `${input}.${crypto.sign(null, Buffer.from(input), privateKey).toString("base64url")}`;
+  assert.throws(() => core.verifyTask(signed, [publicJwk], ORIGIN), code("ERR_INVALID_JWS"));
+});
+
+test("ordinary questions aren't mistaken for secrets", () => {
+  const asks = [["postal_code", "PIN code"], ["loyalty_number", "Library card number"], ["custom:map_pin", "Drop a map pin"], ["custom:gift", "Free lapel pin color"]];
+  for (const [field, label] of asks) {
+    assert.ok(core.signTask(task({ asks: [{ field, label, reason: "For your order", required: true }] }), privateKey, "k1"), label);
+  }
+});
+
+test("a final dot doesn't hide a private address", () => {
+  for (const host of ["localhost.", "metadata.google.internal.", "printer.local."]) {
+    assert.throws(() => core.validateFetchUrl(`https://${host}/`), code("ERR_SSRF_BLOCKED"), host);
+  }
+  assert.equal(core.validateFetchUrl("https://shop.example/").host, "shop.example");
+});
+
+test("joiners are allowed where a language or emoji needs them, and nowhere else", () => {
+  const ok = (text: string) => core.validateSafeString(text).ok;
+  for (const text of ["\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "Love \u2764\ufe0f tee", "\u{1f468}\u200d\u{1f469}\u200d\u{1f467}", "\u0915\u094d\u200d\u0937", "\u0645\u0650\u200c\u062e\u0648", "1\ufe0f\u20e3", "\u{1f44d}\u{1f3fd}"]) {
+    assert.ok(ok(text), JSON.stringify(text));
+  }
+  for (const text of ["Total $1\ufe0f0\ufe0e0", "1\ufe0f\u200d\u{1f525}", "#\ufe0e", "a\u0301\u200cb", "pay\u200cpal", "pay\u200dpal", "a\ufe0fb", "\u200dabc", "abc\u200d", "a\u2028b", "\u202eabc", "\u3164", "   ", ""]) {
+    assert.ok(!ok(text), JSON.stringify(text));
+  }
+});
+
 test("accepts ES256 keys", () => {
   const pair = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
   const jwk = { ...pair.publicKey.export({ format: "jwk" }), kid: "es", alg: "ES256" } as core.TriggerJwk;
@@ -107,9 +138,15 @@ test("rejects tasks that break a rule", () => {
     ["ERR_CROSS_ORIGIN_URL", task({ action: { type: "submit", url: "https://evil.example/x" } })],
     ["ERR_CROSS_ORIGIN_URL", task({ web_url: "https://evil.example/x" })],
     ["ERR_ACTION_FIELDS", task({ action: { type: "web" } })],
+    ["ERR_NO_COST", task({ cost: undefined })],
+    ["ERR_ASKS_FOR_SECRET", task({ asks: [{ field: "custom:pay", label: "Card number and CVV", reason: "To verify you", required: true }] })],
+    ["ERR_ASKS_FOR_SECRET", task({ asks: [{ field: "custom:code", label: "Code", reason: "The one-time code we sent", required: true }] })],
+    ["ERR_ASKS_FOR_SECRET", task({ asks: [{ field: "custom:pin", label: "Your PIN", reason: "To unlock it", required: true }] })],
+    ["ERR_ASKS_FOR_SECRET", task({ asks: [{ field: "custom:x", label: "Pin", reason: "To unlock it", required: true }] })],
+    ["ERR_UNSAFE_STRING_BLANK", task({ asks: [{ field: "date_of_birth", label: "\u2800", reason: "For your record", required: true }] })],
     ["ERR_NO_SCREEN", { ...task(), screen: undefined }],
     ["ERR_DUPLICATE_ASK", task({ asks: [task().asks[0], task().asks[0]] })],
-    ["ERR_UNSAFE_STRING_BIDI", task({ issuer_name: "Harbor\u202e Hotel" })],
+    ["ERR_UNSAFE_STRING_BIDI", task({ issuer_name: "Harborview\u202e Hotel" })],
     ["ERR_UNSAFE_STRING_CONTROL", task({ type: "checkin", title: "Check in\nFree" })],
   ];
   for (const [expected, payload] of cases) {

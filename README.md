@@ -14,7 +14,7 @@ It could be checking in to a hotel, charging a car, rebooking a flight, filling 
 4. You approve, and the app sends only those details.
 5. The business sends back a **signed result** and updates its own screen.
 
-Shopping uses the shop's [UCP](https://ucp.dev) checkout. Your one approval places the order and pays for it, without a trip to the shop's page. If the app and shop share no payment method, you pay on the shop's page instead.
+Shopping uses the shop's [UCP](https://ucp.dev) checkout. It is designed so that one approval places the order and pays for it. **That has only been tested with a mock shop and mock payment.** Real shops decide which apps may do this, and otherwise you pay on the shop's page. See [what works today](spec/shopping-with-ucp.md#what-works-with-real-shops-today).
 
 ## Try it
 
@@ -45,7 +45,11 @@ It is an open-source layer that any AI app can build in. No single company has t
 1. **AI apps first.** An app adds a scanner, an NFC reader and the approval sheet. People scan or tap inside the app, or send it a link from the share sheet. This needs nothing new from Apple or Google.
 2. **Phones later, maybe.** If Apple or Google supported it natively, a normal scan or tap could open straight in the AI app you chose. Today the phone opens the browser, where the same link shows a normal web page.
 
-Businesses can start at step 1, and their codes and tags wouldn't need to change for step 2. [Known limits](spec/core.md#known-limits) covers what the draft doesn't solve.
+Businesses can start at step 1, and their codes and tags wouldn't need to change for step 2. [Known limits](spec/core.md#known-limits) covers what the draft doesn't solve. The biggest one is that UTP [doesn't prove who you are](spec/core.md#proving-who-someone-is).
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a problem.
 
 ## License
 

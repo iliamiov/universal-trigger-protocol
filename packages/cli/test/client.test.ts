@@ -110,11 +110,12 @@ test("asks again when the price goes up, not when it goes down", async () => {
   assert.equal(down.sheets.length, 1);
 });
 
-test("a declined price rise stops the task", async () => {
+test("a declined price rise stops the task, and says the details were already shared", async () => {
   let asked = 0;
   const s = site(task(), [task({ id: "tsk_charge_2", cost: price(9900) })]);
   const outcome = await runTask(`${ORIGIN}/6`, person({ approve: async () => ({ approved: ++asked === 1 }) }).value, s);
   assert.equal(outcome.status, "cancelled");
+  assert.match(outcome.message, /VoltGrid already has the details/);
   assert.equal(s.posts.at(-1)?.submission.decision, "cancel");
 });
 
@@ -167,7 +168,7 @@ test("optional details show their value, and missing ones are asked for only whe
   const skipped = await run([]);
   assert.deepEqual(skipped.sheets[0].optional.map((item) => [item.field, item.value]), [["phone", "+1 555 010 0134"], ["custom:note", undefined]]);
   const text = renderSheet(skipped.sheets[0]);
-  assert.ok(text.includes("Phone: +1 555 010 0134") && text.includes("Note: (asked only if you share it)"));
+  assert.ok(text.includes("Phone number: +1 555 010 0134") && text.includes('Their question: "Note": (asked only if you share it)'));
   assert.deepEqual([skipped.asked, skipped.values], [[], { loyalty_number: "VG-1" }]);
 
   const chosen = await run(["custom:note"]);
@@ -309,10 +310,10 @@ test("UCP: a checkout that is cancelled or loses its payment page after approval
   assert.deepEqual(stuck.opened, []);
 });
 
-test("UCP: different items stop the purchase", async () => {
+test("UCP: different items are never offered for approval, and the shop's page opens instead", async () => {
   const p = person();
-  await assert.rejects(runTask(`${ORIGIN}/6`, p.value, ucpSite([{ amount: 15120, quantity: 2 }]).opts), code("ERR_CHECKOUT_MISMATCH"));
-  assert.equal(p.sheets.length, 0);
+  assert.equal((await runTask(`${ORIGIN}/6`, p.value, ucpSite([{ amount: 15120, quantity: 2 }]).opts)).status, "handed_off");
+  assert.deepEqual([p.sheets.length, p.sheets[0].price, p.sheets[0].opensPage?.url], [1, undefined, `${ORIGIN}/6`]);
 });
 
 test("UCP: the ZIP code is sent only with permission", async () => {
@@ -456,7 +457,8 @@ test("UCP catalog: the shop's web page opens when a variant can't be chosen here
     };
     const p = person({ chooseVariant: pick, ...extra });
     const outcome = await runTask(`${ORIGIN}/6`, p.value, s.opts);
-    assert.deepEqual([outcome.status, p.opened, s.calls.length, p.sheets.length], ["handed_off", [`${ORIGIN}/6`], 0, 0], name);
+    assert.deepEqual([outcome.status, p.opened, s.calls.length, p.sheets.length], ["handed_off", [`${ORIGIN}/6`], 0, 1], name);
+    assert.equal(p.sheets[0].opensPage?.url, `${ORIGIN}/6`, name);
   }
 });
 
@@ -473,8 +475,8 @@ test("UCP catalog: stopping, a single variant, and a shop that swaps the variant
 
   const swapped = ucpSite([{ amount: 15120, id: "shoe-9/Slate" }], true, { items: SHOE, catalog: stock });
   const p = chooser([{ Size: "10", Color: "Slate" }]);
-  await assert.rejects(runTask(`${ORIGIN}/6`, p.value, swapped.opts), code("ERR_CHECKOUT_MISMATCH"));
-  assert.equal(p.sheets.length, 0);
+  assert.equal((await runTask(`${ORIGIN}/6`, p.value, swapped.opts)).status, "handed_off");
+  assert.deepEqual(p.sheets.map((sheet) => sheet.price), [undefined], "the swapped shoe is never shown as an order");
 });
 
 test("UCP catalog: an exact id still skips the catalog", async () => {
@@ -484,9 +486,9 @@ test("UCP catalog: an exact id still skips the catalog", async () => {
   assert.deepEqual([s.catalogCalls.length, p.asked.length, p.sheets[0].lines[0].label], [0, 0, "1 x Trail shoe"]);
 });
 
-test("saved details match options by name, but not when out of stock or already chosen", () => {
+test("saved preferences match options by name, but not when out of stock or already chosen", () => {
   const product: ProductChoice = {
-    shop: "Shop",
+    shop: { name: "Shop", domain: "shop.example", firstTime: true },
     title: "Shoe",
     options: [
       { name: "Size", values: [{ label: "10" }, { label: "11", available: false }] },
@@ -497,4 +499,119 @@ test("saved details match options by name, but not when out of stock or already 
   assert.deepEqual(matchOptions(product, { size: "10", color: "slate", phone: "10" }), { Size: "10", Color: "Slate" });
   assert.deepEqual(matchOptions(product, { size: "11", color: "Red" }), {});
   assert.deepEqual(matchOptions({ ...product, chosen: { Size: "10" } }, { size: "10" }), {});
+});
+
+test("a shop can't name an option after a personal detail to read it", () => {
+  const names = ["date_of_birth", "Date of Birth", "allergies", "E-mail", "Phone number", "ZIP", "full_name", "Name"];
+  const saved = Object.fromEntries(names.map((name) => [name, "x"]));
+  const options = names.map((name) => ({ name, values: [{ label: "x" }] }));
+  assert.deepEqual(matchOptions({ shop: { name: "S", domain: "s.example", firstTime: true }, title: "T", options, chosen: {} }, saved), {});
+});
+
+test("whoever answers a question first learns which domain is asking", async () => {
+  const seen: unknown[] = [];
+  const asker = { name: "VoltGrid", domain: "voltgrid.example", firstTime: true };
+  const p = person({ details: {}, fill: async (_ask, from) => { seen.push(from); return "VG-1"; } });
+  await runTask(`${ORIGIN}/6`, p.value, site(task()));
+  const zip = person({ details: { postal_code: "94107" }, mayShareZip: async (from) => { seen.push(from); return false; } });
+  await runTask(`${ORIGIN}/6`, zip.value, ucpSite([{ amount: 15120 }, { amount: 15120 }]).opts);
+  const pick = chooser([undefined]);
+  await runTask(`${ORIGIN}/6`, pick.value, ucpSite(PAID, true, { items: SHOE, catalog: catalog({ "9/Slate": true, "10/Slate": true }) }).opts);
+  assert.deepEqual([...seen, pick.asked[0].shop], [asker, asker, asker]);
+});
+
+/** Answers each approval with the next reply, after the task itself. */
+function replies(value: Task, queue: (() => Response)[]) {
+  const keys: (string | null)[] = [];
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    if (url.endsWith("/universaltrigger.json")) return Response.json({ universaltrigger: "0.1", issuer: ORIGIN, keys: [publicJwk] });
+    if (init.method !== "POST") return new Response(signTask(value, privateKey, "k1"), { headers: { "Content-Type": TASK_MEDIA_TYPE } });
+    keys.push(new Headers(init.headers).get("Idempotency-Key"));
+    return queue.shift()!();
+  }) as unknown as typeof fetch;
+  return { fetchImpl, keys };
+}
+
+test("after approval, anything but a clear answer is reported as unknown", async () => {
+  const result = { universaltrigger: "0.1", issuer: ORIGIN, task_id: "tsk_charge_1", status: "done", message: "Charging.", finished_at: now } as const;
+  const good = () => new Response(signResult(result, privateKey, "k1"), { headers: { "Content-Type": RESULT_MEDIA_TYPE } });
+  const status = (n: number) => () => new Response("", { status: n });
+  const cut = () => new Response(new ReadableStream({ start: (c) => { c.enqueue(new Uint8Array([101])); c.error(new TypeError("terminated")); } }), { headers: { "Content-Type": RESULT_MEDIA_TYPE } });
+  const forged = () => new Response("a.b.c", { headers: { "Content-Type": RESULT_MEDIA_TYPE } });
+  const lost = () => { throw new TypeError("socket closed"); };
+  const cases: [string, (() => Response)[], string, number][] = [
+    ["server errors", [status(502), status(502)], "unknown", 2],
+    ["a server error, then the answer", [status(502), good], "done", 2],
+    ["replies cut off", [cut, cut], "unknown", 2],
+    ["a reply cut off, then the answer", [cut, good], "done", 2],
+    ["a result that doesn't verify", [forged], "unknown", 1],
+    ["a page instead of a result", [() => new Response("ok")], "unknown", 1],
+    ["a redirect", [status(302), status(302)], "unknown", 2],
+    ["lost, then refused as already used", [lost, status(409)], "unknown", 2],
+  ];
+  for (const [name, queue, expected, sent] of cases) {
+    const s = replies(task(), queue);
+    const outcome = await runTask(`${ORIGIN}/6`, person().value, s);
+    assert.deepEqual([outcome.status, s.keys.length, new Set(s.keys).size], [expected, sent, 1], name);
+  }
+  await assert.rejects(runTask(`${ORIGIN}/6`, person().value, replies(task(), [status(403)])), code("ERR_SUBMIT"), "a clear refusal");
+});
+
+test("opening a page needs approval too, for a task or an ordinary link", async () => {
+  const web = task({ asks: [], action: { type: "web" } });
+  delete web.cost;
+  const yes = person();
+  assert.equal((await runTask(`${ORIGIN}/6`, yes.value, site(web))).status, "handed_off");
+  assert.deepEqual([yes.sheets.length, yes.opened, yes.sheets[0].domainConfirmed], [1, [`${ORIGIN}/6`], true]);
+  const no = person({ approve: async () => ({ approved: false }) });
+  assert.deepEqual([(await runTask(`${ORIGIN}/6`, no.value, site(web))).message, no.opened], ["Nothing was opened.", []]);
+
+  for (const answer of [() => new Response("<h1>Menu", { headers: { "Content-Type": "text/html" } }), () => new Response("", { status: 406 })]) {
+    const plain = person();
+    const outcome = await runTask("https://cafe.example/menu", plain.value, { fetchImpl: (async () => answer()) as unknown as typeof fetch });
+    assert.deepEqual([outcome.status, outcome.issuer, plain.opened], ["handed_off", undefined, ["https://cafe.example/menu"]]);
+    const text = renderSheet(plain.sheets[0]);
+    assert.ok(text.includes("cafe.example") && !text.includes("Domain confirmed"));
+  }
+});
+
+test("the sheet uses the app's names for details, marks the business's own questions, and lists what isn't shared", async () => {
+  const asks = [
+    { field: "email", label: "Loyalty ID", reason: "For points", required: true },
+    { field: "custom:color", label: "Car color", reason: "To find you", required: true },
+  ];
+  const p = person({ details: { email: "a@b.example", phone: "+1 555 010 0134", date_of_birth: "1990-04-17" }, fill: async () => "Blue" });
+  p.value.address = { street_address: "12 Alder Street", address_locality: "SF", postal_code: "94107", address_country: "US" };
+  const handler = { name: "com.example.wallet", label: "Wallet", pay: async () => undefined };
+  await runTask(`${ORIGIN}/6`, p.value, { ...site(task({ asks, cost: { kind: "free" } })), paymentHandlers: [handler] });
+  assert.deepEqual(p.sheets[0].shares.map(({ label, custom }) => [label, custom]), [["Email", undefined], ["Car color", true]]);
+  assert.deepEqual(p.sheets[0].notShared, ["Phone number", "Home address", "Date of birth", "Payment card"]);
+  const text = renderSheet(p.sheets[0]);
+  for (const part of ['Their question: "Car color": Blue', "NOT shared: Phone number", "No charge", "only voltgrid.example is confirmed"]) assert.ok(text.includes(part), part);
+  assert.ok(!text.includes("Loyalty ID"));
+});
+
+test("a card number typed into a business's question is never sent", async () => {
+  const ask = { field: "custom:ref", label: "Reference", reason: "To find you", required: true };
+  for (const typed of ["4111 1111 1111 1111", "my card is 4111-1111-1111-1111 123"]) {
+    const s = site(task({ asks: [ask] }));
+    await assert.rejects(runTask(`${ORIGIN}/6`, person({ fill: async () => typed }).value, s), code("ERR_CARD_NUMBER"), typed);
+    assert.equal(s.posts.length, 0);
+  }
+  // Not a card: a wrong check digit, a phone's IMEI and a barcode.
+  for (const typed of ["4111 1111 1111 1112", "353918080124567", "356938035643809", "4006381333931"]) {
+    assert.equal((await runTask(`${ORIGIN}/6`, person({ fill: async () => typed }).value, site(task({ asks: [ask] })))).status, "done", typed);
+  }
+});
+
+test("a link that can't be reached gives a clear error", async () => {
+  const fetchImpl = (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch;
+  await assert.rejects(runTask(`${ORIGIN}/6`, person().value, { fetchImpl }), code("ERR_TASK_FETCH"));
+});
+
+test("a changed task that doesn't verify is unknown, and a refusal after sharing says who has the details", async () => {
+  const forged = () => new Response("a.b.c", { status: 409, headers: { "Content-Type": TASK_MEDIA_TYPE } });
+  assert.equal((await runTask(`${ORIGIN}/6`, person().value, replies(task(), [forged]))).status, "unknown");
+  const refused = replies(task(), [() => new Response("", { status: 403 })]);
+  await assert.rejects(runTask(`${ORIGIN}/6`, person().value, refused), /refused the request \(403\)\. VoltGrid already has the details/);
 });

@@ -2,7 +2,16 @@
 
 **Draft 0.1. This is a concept.** It was written against UCP release 2026-08-25. It has only been tested with a mock shop and a mock payment provider, and **no real money has moved**. The messages match UCP's published schemas.
 
-UCP already covers carts, prices, checkout and orders. The Universal Trigger Protocol (UTP) doesn't repeat any of that. It adds the approval sheet in the person's own AI app. **One approval there places the order and pays for it.** The shop's page is only a fallback.
+UCP already covers carts, prices, checkout and orders. The Universal Trigger Protocol (UTP) doesn't repeat any of that. It adds the approval sheet in the person's own AI app. **It is designed so that one approval there places the order and pays for it.** Otherwise the person finishes on the shop's page.
+
+## What works with real shops today
+
+**In-app payment has only worked with the mock shop.** For a real shop, all of this has to be true:
+
+- **The app speaks the shop's version of UCP.** This client uses UCP over REST. The five Shopify stores we looked at in December 2026 offer it over MCP, which this client doesn't support yet, so it would open their web page.
+- **The shop lets this app place orders.** [Shopify requires a token](https://shopify.dev/docs/agents/carts-and-checkout/checkout-mcp) for that step. According to a reply in [its developer forum](https://community.shopify.dev/t/how-can-a-token-tier-ucp-client-obtain-permission-to-call-complete-checkout/36590), access is granted case by case.
+- **They share a payment method,** and the payment provider has accepted the app.
+- **The price is known before approval.** If the shop can only work out tax or delivery from the full address, the person is asked a second time.
 
 ## UCP's own link
 
@@ -68,18 +77,19 @@ UCP asks for "a trusted and deterministic UI for the user to review the checkout
 This uses UCP's Get Product call (`POST /catalog/product`), part of `dev.ucp.shopping.catalog.lookup`.
 
 1. The app asks for the product and gets its options, such as Size and Color.
-2. It fills in what it already knows about the person and asks them for the rest. An AI model may help here, because the person still approves the exact variant on the sheet.
+2. It may suggest a saved preference, such as a size, and asks the person for the rest. **The person confirms each choice before it is sent,** after seeing the shop's domain. An AI model may help with suggestions.
 3. It sends the choices so far as `selected`. The shop answers with what is in stock for that selection.
 4. It repeats this until every option is chosen and one variant in stock matches.
 
 Rules for the app:
 
+- **It must match option names against shopping preferences only, never the person's details.** The shop chooses the names. Without this rule, a shop could offer an "option" called `date_of_birth` with every date in it, and learn the answer.
 - **It must not treat the returned variants as the full list.** UCP returns only those that match the current selection.
 - **It must compare `selected` in the answer with what it sent.** If a combination doesn't exist, the shop drops part of the selection. The app must then ask again, never accept the shop's substitute.
 - It must not offer a value the shop says is out of stock for the current selection.
 - The approval sheet must show the chosen options, even if the checkout's own item title leaves them out.
 
-The shop sees the chosen options before the person approves. The app must not send anything else about them at this stage.
+The shop sees the chosen options before the person approves the order. The app must not send anything else about them at this stage.
 
 ## Paying
 
@@ -94,12 +104,12 @@ UCP calls each way to pay a payment handler. The shop lists the ones it accepts 
 
 | Part | In the demo | In a real app |
 | :--- | :--- | :--- |
-| Payment provider | "Mock Pay" on your own computer. Anyone can ask it for a token | A provider with a UCP handler, such as Google Pay or Shop Pay, and an agreement with it |
+| Payment provider | "Mock Pay" on your own computer. Anyone can ask it for a token | A provider with a UCP handler, such as Google Pay, Shop Pay or [Stripe](https://docs.stripe.com/agentic-commerce/protocols/ucp/stripe-payments-handler) (in private preview), and an agreement with it |
 | Card | Made up. No money moves | Held by the provider or wallet, never by the app |
 | Approval | Typing "y" in a terminal | Face ID or similar |
 | Shop | Made up | A shop whose UCP checkout accepts that handler |
 
-**A wallet may show its own confirmation too.** One approval is only possible if the provider lets the app's sheet be the confirmation, or if the wallet's sheet replaces it. That has to be agreed with each provider.
+**A wallet may show its own confirmation too.** One approval is only possible if the provider lets the app's sheet be the confirmation, or if the wallet's sheet replaces it. That has to be agreed with each provider. [Shop Pay](https://shopify.dev/docs/agents/carts-and-checkout/shop-pay-handler), for example, has the buyer confirm in its own wallet or link their account first. It also checks the delivery address, which this client's payment interface doesn't pass on yet.
 
 **AP2 is not required, and isn't built here.** UCP recommends it for agents, because the person's device signs the exact terms, which protects them better than a token. It would fit at step 9.
 
@@ -117,13 +127,13 @@ The email can be a relay address. The app must not send a phone number unless it
 
 - **The total goes up,** once the address is known or while the order is being placed: the app asks again and gets a new token. A lower total needs no new approval.
 - **The delivery option is left open:** the app picks the cheapest. If that adds a cost, it asks again.
-- **The bank wants a check** (`requires_escalation`): the app opens `continue_url`, then carries on when the shop is ready.
-- **The payment is declined:** the app opens `continue_url`, so the person can pay another way.
-- **The answer is lost:** the order may or may not exist. The app must read the checkout first. If that doesn't settle it, it may repeat the same request once with the same `Idempotency-Key`. If it's still unclear, it must say so and never suggest that nothing was bought.
+- **The bank wants a check** (`requires_escalation`): the app asks to open `continue_url`, then carries on when the shop is ready.
+- **The payment is declined:** the app asks to open `continue_url`, so the person can pay another way.
+- **The answer is lost:** the order may or may not exist. The app must read the checkout first. If that doesn't settle it, it may repeat the same request once with the same `Idempotency-Key`. If it's still unclear, it must say so and never suggest that nothing was bought. "Busy" answers such as `409` count as unclear, not as a refusal. **Until it is settled, the app must not open a page where the person could pay again.**
 
 ## Falling back to the shop's page
 
-**The app opens the checkout's `continue_url`** when it can't pay for the order itself:
+**The shop can point `continue_url` at any domain, so the app must show the address and ask before opening it.** It uses that page when it can't pay for the order itself:
 
 - The app and shop share no payment method.
 - The app doesn't have the person's name, address or email.
@@ -131,7 +141,7 @@ The email can be a relay address. The app must not send a phone number unless it
 
 The sheet then says "You pay on" that domain, and the app doesn't send the person's details.
 
-**The app opens the task's `web_url`** if the shop has no checkout it can use, has no catalog for a `product_id`, or has nothing in stock.
+**The app opens the task's `web_url`** if the shop has no checkout it can use, has no catalog for a `product_id`, or has nothing in stock. It does the same if anything goes wrong before the approval sheet, such as a refused request or a checkout with different items. The person approves opening the page first.
 
 ## The result
 
@@ -139,7 +149,7 @@ The sheet then says "You pay on" that domain, and the app doesn't send the perso
 
 ## ZIP codes
 
-Tax and delivery prices often need a ZIP code. The app asks once whether shops may see it, then remembers the answer. Without permission, the sheet shows the price the shop gives without it.
+Tax and delivery prices often need a ZIP code. The app asks whether this shop may see it, showing the shop's domain, and may remember the answer for that domain only. Without permission, the sheet shows the price the shop gives without it.
 
 ## Not covered
 

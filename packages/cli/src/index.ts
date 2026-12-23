@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { TriggerError } from "@universaltrigger/core";
 import { matchOptions, runTask } from "./client.ts";
+import type { Asker } from "./client.ts";
 import { mockPayHandler } from "./payment.ts";
 import { renderOutcome, renderSheet } from "./render.ts";
 
@@ -18,7 +19,7 @@ const USAGE = `Usage: universaltrigger <link> [options]
 
 Opens a task link, shows the approval sheet and prints the result.
 
-  --details <file>       JSON file of your details, such as {"full_name": "..."}
+  --details <file>       JSON file of your details, such as {"full_name": "..."}. See examples/my-details.json
   --state <file>         Remembers known businesses (default: ~/.universaltrigger/state.json)
   --ucp-profile <url>    This app's hosted UCP profile, needed for UCP shopping
   --mock-pay <url>       Pay in the app with the demo's Mock Pay (no real money)
@@ -27,7 +28,8 @@ Opens a task link, shows the approval sheet and prints the result.
 
 interface State {
   known: string[];
-  shareZip?: boolean;
+  /** Whether each shop may see the ZIP code, by domain. */
+  shareZip?: Record<string, boolean>;
 }
 
 async function main(): Promise<number> {
@@ -46,7 +48,8 @@ async function main(): Promise<number> {
     console.log(USAGE);
     return values.help ? 0 : 2;
   }
-  // Approval must come from a person at a keyboard, not from a script or AI model piping in "y".
+  // Refuses piped-in answers. This is no real barrier: a script or an AI agent can open a fake terminal. A real app
+  // needs approval the agent can't reach, such as Face ID on the person's own device.
   if (!process.stdin.isTTY) {
     console.error("Stopped: approval needs a person at an interactive terminal. Piped input is refused.");
     return 1;
@@ -57,9 +60,17 @@ async function main(): Promise<number> {
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
   };
-  const { shipping_address: address, ...details } = values.details ? JSON.parse(fs.readFileSync(values.details, "utf8")) : {};
+  const { shipping_address: address, preferences = {}, ...details } = values.details ? JSON.parse(fs.readFileSync(values.details, "utf8")) : {};
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const yes = async (question: string) => /^y(es)?$/i.test((await rl.question(question)).trim());
+  const declined = new Set<string>();
+  let introduced = false;
+  /** Says who is asking before the first question that comes ahead of the approval sheet. */
+  const introduce = ({ name, domain, firstTime }: Asker) => {
+    if (introduced) return;
+    introduced = true;
+    console.log(`${domain} is asking. It calls itself "${name}".${firstTime ? " You haven't used it before." : ""}`);
+  };
 
   try {
     const outcome = await runTask(
@@ -77,18 +88,21 @@ async function main(): Promise<number> {
           const approved = await yes("Approve? [y/N] ");
           return { approved, optional };
         },
-        async fill(ask) {
+        async fill(ask, asker) {
+          introduce(asker);
           const options = ask.options ?? [];
           options.forEach((option, i) => console.log(`  ${i + 1}. ${option}`));
           const answer = (await rl.question(`${ask.label} (${ask.reason}): `)).trim();
           return options[Number(answer) - 1] ?? (answer || undefined);
         },
         async chooseVariant(product) {
+          introduce(product.shop);
           if (product.problem) console.log(product.problem);
-          const saved = matchOptions(product, details);
-          if (Object.keys(saved).length > 0) {
-            for (const [name, label] of Object.entries(saved)) console.log(`${product.title}: using your saved ${name}, ${label}`);
-            return saved;
+          for (const [name, label] of Object.entries(matchOptions(product, preferences))) {
+            if (declined.has(name)) continue;
+            // The shop sees this at once, so a saved preference is only ever a suggestion.
+            if (await yes(`${product.title}: use your saved ${name}, ${label}? ${product.shop.domain} will see it. [y/N] `)) return { [name]: label };
+            declined.add(name);
           }
           const option = product.options.find((item) => !Object.hasOwn(product.chosen, item.name));
           if (!option) return undefined;
@@ -103,11 +117,14 @@ async function main(): Promise<number> {
         },
         openUrl: async (url) => console.log(`Open this page: ${url}`),
         async mayShareZip(shop) {
-          if (state.shareZip === undefined) {
-            state.shareZip = await yes(`Share your ZIP code with shops to see tax and delivery prices? ${shop} is asking. [y/N] `);
+          introduce(shop);
+          const answers = typeof state.shareZip === "object" ? state.shareZip : {};
+          if (!Object.hasOwn(answers, shop.domain)) {
+            answers[shop.domain] = await yes(`Let ${shop.domain} see your ZIP code now, to work out tax and delivery? [y/N] `);
+            state.shareZip = answers;
             save();
           }
-          return state.shareZip;
+          return answers[shop.domain];
         },
       },
       {
@@ -117,7 +134,7 @@ async function main(): Promise<number> {
       },
     );
     console.log(renderOutcome(outcome));
-    if (outcome.status === "done" && !state.known.includes(outcome.issuer)) {
+    if (outcome.status === "done" && outcome.issuer && !state.known.includes(outcome.issuer)) {
       state.known.push(outcome.issuer);
       save();
     }

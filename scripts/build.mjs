@@ -2,7 +2,7 @@
 /**
  * Zero-dependency ESM builder for Universal Trigger Protocol monorepo packages.
  * Uses Node's built-in stripTypeScriptTypes() to emit standard JavaScript
- * in packages/<pkg>/dist/ compatible with Node 20/22/24/26, Bun, Deno, and Edge Workers.
+ * in packages/<pkg>/dist/.
  */
 import fs from "node:fs";
 import path from "node:path";

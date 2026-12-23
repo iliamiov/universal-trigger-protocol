@@ -1,12 +1,11 @@
 # Specification & Schema License (CC-BY-4.0)
 
-All normative specification documents (`spec/`), machine-readable schemas (`schemas/`),
-cryptographic test vectors (`test-vectors/`), and design/strategy documentation (`design/`,
-`strategy/`) in this repository are licensed under the **Creative Commons Attribution 4.0
+The specification documents (`spec/`) and the machine-readable schemas
+(`packages/core/schemas/`) in this repository are licensed under the **Creative Commons Attribution 4.0
 International License (CC-BY-4.0)**:
 
 https://creativecommons.org/licenses/by/4.0/legalcode
 
-Software packages (`packages/`), build scripts (`scripts/`), and tooling are licensed
+All other software in `packages/`, build scripts (`scripts/`), and tooling are licensed
 under the **Apache License, Version 2.0** (see `LICENSE`). The browser Web Shim
 (`packages/shim/universaltrigger-shim.js`) is dual-licensed under **MIT OR Apache-2.0**.

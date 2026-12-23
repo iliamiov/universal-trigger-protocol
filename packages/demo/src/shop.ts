@@ -63,7 +63,8 @@ interface Checkout {
   zip?: string;
   email?: string;
   address?: Record<string, string>;
-  status: "open" | "completed" | "canceled";
+  /** "charging" while a payment is under way. Nothing else may touch the checkout until it ends. */
+  status: "open" | "charging" | "completed" | "canceled";
   orderId?: string;
   problem?: string;
 }
@@ -88,7 +89,7 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
   const issuer = createIssuer(origin);
   const checkouts = new Map<string, Checkout>();
   /** Answers already given, so a repeated request with the same key can't place a second order. */
-  const answers = new Map<string, { body: string; view: unknown }>();
+  const answers = new Map<string, { body: string; view: Promise<unknown> }>();
   const handlers = mockPayUrl ? { "com.example.mock_pay": [HANDLER] } : {};
 
   const view = (checkout: Checkout) => {
@@ -115,7 +116,10 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
         payment_handlers: handlers,
       },
       id: checkout.id,
-      status: checkout.status === "open" ? (checkout.email && checkout.address ? "ready_for_complete" : "incomplete") : checkout.status,
+      status:
+        checkout.status === "open" ? (checkout.email && checkout.address ? "ready_for_complete" : "incomplete")
+        : checkout.status === "charging" ? "complete_in_progress"
+        : checkout.status,
       currency: "USD",
       line_items: [
         {
@@ -170,9 +174,11 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
       return;
     }
     const charge = { token: instruments[0].credential?.token, shop: origin, checkoutId: checkout.id, amount: totalOf(checkout), currency: "USD" };
-    const res = await fetch(`${mockPayUrl}/charges`, { method: "POST", body: JSON.stringify(charge) });
-    if (res.ok) placeOrder(checkout);
-    else checkout.problem = "The payment was declined.";
+    checkout.status = "charging"; // Set before waiting, so a second request can't start a second charge.
+    const paid = await fetch(`${mockPayUrl}/charges`, { method: "POST", body: JSON.stringify(charge) }).then((res) => res.ok, () => false);
+    if (paid) return placeOrder(checkout);
+    checkout.status = "open";
+    checkout.problem = "The payment was declined.";
   };
 
   const checkoutApi = async (req: Request, res: http.ServerResponse) => {
@@ -180,10 +186,19 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
     const [id, action] = req.path.slice("/ucp/checkout-sessions".length).split("/").filter(Boolean);
     if (req.method === "GET") return sendJson(res, 200, view(find(id)));
 
+    if (!req.headers["idempotency-key"]) throw new HttpError(400, "Idempotency-Key is missing");
     const key = `${req.path} ${String(req.headers["idempotency-key"])}`;
     const before = answers.get(key);
     if (before && before.body !== req.body) throw new HttpError(409, "This key was used for a different request");
-    if (before) return sendJson(res, 200, before.view);
+    if (before) return sendJson(res, id ? 200 : 201, await before.view);
+    // Remembered before any waiting, so a repeat that arrives early shares this answer instead of starting again.
+    const answer = change(req, id, action);
+    answers.set(key, { body: req.body, view: answer });
+    answer.catch(() => answers.delete(key));
+    return sendJson(res, id ? 200 : 201, await answer);
+  };
+
+  const change = async (req: Request, id: string | undefined, action: string | undefined) => {
     const body = parseStrictJson<CheckoutRequest>(req.body);
 
     let checkout: Checkout;
@@ -196,8 +211,8 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
       checkout = { id: newId("chk"), variantId: variant.id, quantity: line.quantity as number, zip: body.context?.postal_code, status: "open" };
       checkouts.set(checkout.id, checkout);
     } else {
-      checkout = find(id);
-      if (checkout.status !== "open") throw new HttpError(409, "This checkout is closed");
+      checkout = find(id ?? "");
+      if (checkout.status !== "open") throw new HttpError(409, "This checkout is closed, or a payment is under way");
       if (req.method === "PUT" && !action) {
         checkout.email = body.buyer?.email;
         checkout.address = body.fulfillment?.methods?.[0]?.destinations?.[0];
@@ -209,9 +224,7 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
         throw new HttpError(404, "Not found");
       }
     }
-    const answer = view(checkout);
-    answers.set(key, { body: req.body, view: answer });
-    return sendJson(res, id ? 200 : 201, answer);
+    return view(checkout);
   };
 
   return (req, res) => {

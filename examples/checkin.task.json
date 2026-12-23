@@ -1,14 +1,14 @@
 {
   "universaltrigger": "0.1",
   "id": "tsk_example_checkin",
-  "issuer": "https://harborhotel.example",
-  "issuer_name": "Harbor Hotel",
+  "issuer": "https://harborview.example",
+  "issuer_name": "Harborview Hotel",
   "issued_at": 1797890000,
   "expires_at": 1797890300,
   "type": "checkin",
   "title": "Check in",
-  "summary": "Finds your booking and gives you your room.",
-  "place": "Lobby screen 1",
+  "summary": "Finds your booking and checks you in.",
+  "place": "Harborview Hotel, San Francisco",
   "screen": {
     "session": "ses_example_01",
     "match_code": "47"
@@ -38,11 +38,11 @@
   },
   "action": {
     "type": "submit",
-    "url": "https://harborhotel.example/checkin"
+    "url": "https://harborview.example/checkin"
   },
   "result_to": [
     "person",
     "screen"
   ],
-  "web_url": "https://harborhotel.example/checkin"
+  "web_url": "https://harborview.example/checkin"
 }

@@ -14,7 +14,7 @@ import { createIssuer, HttpError, newId, now, page, send, sendHtml, sendJson, wa
 import type { Handler } from "./issuer.ts";
 import { qrSvg } from "./qr.ts";
 
-type ScreenState = "waiting" | "opened" | "done" | "failed" | "cancelled";
+type ScreenState = "waiting" | "opened" | "done" | "failed";
 
 interface Session {
   id: string;
@@ -23,31 +23,39 @@ interface Session {
   matchCode: string;
   expiresAt: number;
   state: ScreenState;
-  task?: string;
-  /** Kept so that a retry with the same key gets the same answer. */
-  answer?: { key: string; body: string; result: string };
+  /**
+   * Each phone that opens the code gets its own task, so a stranger who cancels or gets it wrong can't end anyone
+   * else's check-in. The answer is kept so that a retry with the same key gets the same one.
+   */
+  tasks: Map<string, { key: string; body: string; result: string } | null>;
+  failures: number;
   listeners: Set<http.ServerResponse>;
 }
 
 const SESSION_SEC = 300;
-const NAME = "Harbor Hotel";
+/** Limits on one code, so it can't be used to guess bookings or fill up memory. */
+const MAX_FAILURES = 5;
+const MAX_TASKS = 50;
+/** Reloading the screen makes a new code each time. Past this many, the oldest one goes. */
+const MAX_SESSIONS = 1000;
+const NAME = "Harborview Hotel";
 
 /** Made-up bookings. */
-const BOOKINGS: Record<string, { name: string; room: string; checkedIn: boolean }> = {
-  HH4821: { name: "alex rivera", room: "1408", checkedIn: false },
+const BOOKINGS: Record<string, { name: string; checkedIn: boolean }> = {
+  "HV-4092": { name: "alex rivera", checkedIn: false },
 };
 
 const SCREEN_SCRIPT = `
-const text={opened:["Continue on your phone","Check that your app shows the same number."],
-done:["You're checked in","Your room details are on your phone."],
+const text={waiting:["Check in with your AI app","Scan the code, then approve on your phone."],
+opened:["Continue on your phone","Check that your app shows the same number."],
+done:["You're checked in","Collect your key at the front desk. Please have your ID ready."],
 failed:["Please see the front desk","We couldn't check you in here."],
-cancelled:["Check-in cancelled","Nothing was shared."],
 expired:["This code has expired","Getting a new one."]};
 const box=document.querySelector("main"),start=box.dataset;
 const feed=new EventSource("/screen/events?session="+start.session+"&token="+start.token);
 feed.onmessage=(event)=>{const state=JSON.parse(event.data).state;if(!text[state])return;
 document.querySelector("h1").textContent=text[state][0];document.querySelector("#line").textContent=text[state][1];
-if(state!=="opened"){document.querySelector("#scan").remove();feed.close();setTimeout(()=>location.reload(),state==="expired"?1500:8000)}};
+if(state!=="opened"&&state!=="waiting"){document.querySelector("#scan").remove();feed.close();setTimeout(()=>location.reload(),state==="expired"?1500:8000)}};
 setTimeout(()=>feed.onmessage({data:'{"state":"expired"}'}),start.seconds*1000);`;
 
 export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Handler {
@@ -66,6 +74,8 @@ export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Han
     return session;
   };
 
+  const closed = (session: Session) => session.state === "done" || session.state === "failed";
+
   const newSession = (): Session => {
     for (const [id, old] of sessions) if (old.expiresAt <= now()) sessions.delete(id);
     const session: Session = {
@@ -74,8 +84,11 @@ export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Han
       matchCode: String(crypto.randomInt(10, 100)),
       expiresAt: now() + SESSION_SEC,
       state: "waiting",
+      tasks: new Map(),
+      failures: 0,
       listeners: new Set(),
     };
+    if (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value as string);
     sessions.set(session.id, session);
     return session;
   };
@@ -86,10 +99,10 @@ export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Han
       id: newId("tsk"),
       issuer: origin,
       issuer_name: NAME,
-      issued_at: now(),
+      issued_at: Math.min(now(), session.expiresAt - 1), // The clock may tick after the session was checked.
       expires_at: session.expiresAt,
-      type: "checkin", title: "Check in", summary: "Finds your booking and gives you your room.",
-      place: "Lobby screen 1",
+      type: "checkin", title: "Check in", summary: "Finds your booking and checks you in.",
+      place: "Harborview Hotel, San Francisco",
       screen: { session: session.id, match_code: session.matchCode },
       asks: [
         { field: "full_name", label: "Full name", reason: "To find your booking", required: true },
@@ -117,8 +130,9 @@ export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Han
       message: "You're checked in.",
       reference: submission.values.booking_reference.trim().toUpperCase(),
       details: [
-        { label: "Room", value: booking.room },
-        { label: "Floor", value: booking.room.slice(0, -2) },
+        // Anyone who has seen a confirmation email knows the name and reference, so neither proves who this is.
+        // The room number waits for the front desk, where someone checks ID.
+        { label: "Your key", value: "At the front desk, with your ID" },
       ],
     };
   };
@@ -157,10 +171,12 @@ export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Han
           page(NAME, `<h1>Check in at ${NAME}</h1><p>Open this link in an AI app that supports it, or see the front desk.</p>`),
         );
       }
-      if (session.answer) throw new HttpError(410, "This code has already been used.");
-      session.task ??= taskFor(session);
+      if (closed(session)) throw new HttpError(410, "This code has already been used.");
+      if (session.tasks.size >= MAX_TASKS) throw new HttpError(429, "Too many people have opened this code. See the front desk.");
+      const task = taskFor(session);
+      session.tasks.set(task, null);
       if (session.state === "waiting") publish(session, "opened");
-      return send(res, 200, TASK_MEDIA_TYPE, session.task);
+      return send(res, 200, TASK_MEDIA_TYPE, task);
     }
 
     if (req.path === "/checkin" && req.method === "POST") {
@@ -170,13 +186,10 @@ export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Han
       assertSchema("submission", submission);
       const task = verifyTask(submission.task, issuer.keys, origin, { allowLocalhost });
       const session = liveSession(task.screen?.session ?? "");
-      if (session.task !== submission.task) throw new HttpError(409, "This is not the current code.");
-      if (session.answer) {
-        if (session.answer.key === key && session.answer.body === req.body) {
-          return send(res, 200, RESULT_MEDIA_TYPE, session.answer.result);
-        }
-        throw new HttpError(409, "This code has already been used.");
-      }
+      const answer = session.tasks.get(submission.task);
+      if (answer === undefined) throw new HttpError(409, "This is not the current code.");
+      if (answer?.key === key && answer.body === req.body) return send(res, 200, RESULT_MEDIA_TYPE, answer.result);
+      if (answer || closed(session)) throw new HttpError(409, "This code has already been used.");
       const allowed = new Set(task.asks.map((ask) => ask.field));
       if (Object.keys(submission.values).some((field) => !allowed.has(field))) {
         throw new HttpError(400, "Received a detail that wasn't asked for");
@@ -187,8 +200,12 @@ export function hotel(origin: string, bookings = structuredClone(BOOKINGS)): Han
         issuer.privateKey,
         issuer.kid,
       );
-      session.answer = { key, body: req.body, result };
-      publish(session, outcome.status); // The screen gets the state only, never a name or room.
+      session.tasks.set(submission.task, { key, body: req.body, result });
+      // The screen gets the state only, never a name. It moves on when someone checks in, or after too many failures.
+      if (outcome.status === "failed") session.failures += 1;
+      if (outcome.status === "done") publish(session, "done");
+      else if (session.failures >= MAX_FAILURES) publish(session, "failed");
+      else if ([...session.tasks.values()].every((item) => item !== null)) publish(session, "waiting");
       return send(res, 200, RESULT_MEDIA_TYPE, result);
     }
 

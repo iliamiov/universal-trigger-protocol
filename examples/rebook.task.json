@@ -6,14 +6,14 @@
   "issued_at": 1797890000,
   "expires_at": 1797890300,
   "type": "rebook",
-  "title": "Rebook flight PA 402",
-  "summary": "Your flight was cancelled. Changing costs nothing.",
-  "place": "Gate B12",
+  "title": "Rebook flight PA 412",
+  "summary": "Your flight was cancelled. Changing costs nothing. This link was sent to the phone on your booking.",
+  "place": "Gate B14",
   "asks": [
     {
-      "field": "booking_reference",
-      "label": "Booking reference",
-      "reason": "To find your ticket",
+      "field": "full_name",
+      "label": "Full name",
+      "reason": "To check it against the ticket",
       "required": true
     },
     {
@@ -24,7 +24,7 @@
       "options": [
         "PA 418 today, 6:15 PM",
         "PA 422 today, 8:40 PM",
-        "PA 402 tomorrow, 9:05 AM"
+        "PA 412 tomorrow, 9:05 AM"
       ]
     }
   ],

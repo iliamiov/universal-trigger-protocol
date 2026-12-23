@@ -5,7 +5,7 @@ import { readLimited, safeFetch, validateFetchUrl } from "./net.ts";
 import type { NetOptions } from "./net.ts";
 import { assertSchema } from "./schema.ts";
 import { formatMoney, validateSafeString } from "./text.ts";
-import { TriggerError } from "./types.ts";
+import { NotATaskError, TriggerError } from "./types.ts";
 import type { IssuerMetadata, TriggerJwk, Result, Task } from "./types.ts";
 
 export const TASK_MEDIA_TYPE = "application/universaltrigger-task+jwt";
@@ -13,6 +13,12 @@ export const RESULT_MEDIA_TYPE = "application/universaltrigger-result+jwt";
 export const MAX_TASK_LIFETIME_SEC = 3600;
 export const MAX_LINK_REDIRECTS = 2;
 const CLOCK_SKEW_SEC = 60;
+/**
+ * A task must not ask for secrets. This catches honest mistakes and lazy attacks only: other wording or another
+ * language gets past it, so apps must also mark custom questions as the business's own words.
+ */
+const SECRET_RE =
+  /\b(card (number|no)|credit card|debit card|cvv2?|cvc2?|security code|pass ?(word|code|phrase)|pin (code|number)|(card|bank|account|security|enter your) pin|one[- ]time (code|password)|otp|2fa|verification code|social security|ssn|passport (number|no)|seed phrase|private key)\b/i;
 
 export interface CheckOptions {
   allowLocalhost?: boolean;
@@ -59,7 +65,19 @@ export function checkTask(task: Task, origin: string, opts: CheckOptions = {}): 
   if (action.type !== "submit" && (cost || task.asks.length > 0)) {
     throw new TriggerError("ERR_ACTION_FIELDS", `A "${action.type}" action cannot carry cost or asks`);
   }
+  if (action.type === "submit" && !cost) {
+    throw new TriggerError("ERR_NO_COST", "A submit task must state its cost, even when it is free");
+  }
   if (cost && cost.kind !== "free") formatMoney(cost);
+  for (const { field, label, reason } of task.asks) {
+    // Apps show their own names for standard fields, so only the business's own questions can ask for anything else.
+    if (!field.startsWith("custom:")) continue;
+    const text = `${field.replace(/[:_]/g, " ")} | ${label} | ${reason}`;
+    // "PIN" in capitals is a secret. "Drop a map pin" isn't.
+    if (SECRET_RE.test(text) || /\bPIN\b/.test(text) || /^pin$/i.test(label.trim())) {
+      throw new TriggerError("ERR_ASKS_FOR_SECRET", `"${label}" asks for a secret, such as a card number or password`);
+    }
+  }
   if (new Set(task.asks.map((ask) => ask.field)).size !== task.asks.length) {
     throw new TriggerError("ERR_DUPLICATE_ASK", "The same field is asked for twice");
   }
@@ -115,16 +133,25 @@ export interface OpenedTask {
 
 /** Opens the link from a trigger (a QR code, an NFC tag, a button): fetches the signed task, then the keys of the site that finally served it. */
 export async function openTask(url: string, opts: NetOptions & CheckOptions = {}): Promise<OpenedTask> {
+  try {
+    return await fetchTask(url, opts);
+  } catch (err) {
+    if (err instanceof TriggerError) throw err;
+    throw new TriggerError("ERR_TASK_FETCH", "Couldn't reach the site behind this link");
+  }
+}
+
+async function fetchTask(url: string, opts: NetOptions & CheckOptions): Promise<OpenedTask> {
   const { res, finalUrl } = await safeFetch(
     url,
     { headers: { Accept: TASK_MEDIA_TYPE } },
     { ...opts, maxRedirects: MAX_LINK_REDIRECTS },
   );
+  // 406 is how a server says it has no task version of this page.
+  if (res.status === 406) throw new NotATaskError(finalUrl.href);
   if (!res.ok) throw new TriggerError("ERR_TASK_FETCH", `${finalUrl.href} returned ${res.status}`);
   const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-  if (type !== TASK_MEDIA_TYPE) {
-    throw new TriggerError("ERR_NOT_A_TASK", "This link is a normal web page, not a task");
-  }
+  if (type !== TASK_MEDIA_TYPE) throw new NotATaskError(finalUrl.href);
   const jws = (await readLimited(res)).trim();
   const keys = await fetchKeys(finalUrl.origin, opts);
   return { jws, task: verifyTask(jws, keys, finalUrl.origin, opts), keys };

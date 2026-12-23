@@ -18,7 +18,8 @@ export function validateFetchUrl(urlStr: string, opts?: { allowLocalhost?: boole
     throw new TriggerError("ERR_SSRF_BLOCKED", `Invalid URL: "${urlStr}"`);
   }
 
-  const rawHost = parsed.hostname.toLowerCase();
+  // "localhost." is the same host as "localhost", so the final dot must not hide it from the checks below.
+  const rawHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
   const unbracketedHost = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
   const isLocalHost =
     unbracketedHost === "localhost" || unbracketedHost === "127.0.0.1" || unbracketedHost === "::1";
