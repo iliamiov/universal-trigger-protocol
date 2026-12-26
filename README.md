@@ -14,7 +14,7 @@ It could be checking in to a hotel, charging a car, rebooking a flight, filling 
 4. You approve, and the app sends only those details.
 5. The business sends back a **signed result** and updates its own screen.
 
-Shopping uses the shop's [UCP](https://ucp.dev) checkout. It is designed so that one approval places the order and pays for it. **That has only been tested with a mock shop and mock payment.** Real shops decide which apps may do this, and otherwise you pay on the shop's page. See [what works today](spec/shopping-with-ucp.md#what-works-with-real-shops-today).
+Shopping uses the shop's [UCP](https://ucp.dev) checkout. It is designed so that one approval places the order and pays for it. **That has only been tested with a mock shop and mock payment.** With live Shopify stores, only looking up products has been tried. Real shops decide which apps may place orders, and otherwise you pay on the shop's page. See [what works today](spec/shopping-with-ucp.md#what-works-with-real-shops-today).
 
 ## Try it
 

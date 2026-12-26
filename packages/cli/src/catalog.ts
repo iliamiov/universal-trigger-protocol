@@ -1,11 +1,10 @@
-import { parseStrictJson, TriggerError, readLimited, safeFetch } from "@universaltrigger/core";
+import { TriggerError } from "@universaltrigger/core";
 import type { Task } from "@universaltrigger/core";
 import { askerOf } from "./client.ts";
 import type { Asker, Person, ProductChoice } from "./client.ts";
+import type { Shop } from "./transport.ts";
 import { safeText } from "./ucp.ts";
-import type { UcpOptions } from "./ucp.ts";
 
-const MAX_CATALOG_BYTES = 1_048_576;
 const MAX_ROUNDS = 20;
 
 /** One exact variant, ready for checkout. `options` is what was chosen, such as "Size: 10". */
@@ -50,21 +49,11 @@ function readProduct(product: Partial<Product> | undefined): Product | null {
   }
 }
 
-async function getProduct(endpoint: string, id: string, chosen: Map<string, string>, opts: UcpOptions): Promise<Product | null> {
+async function getProduct(shop: Shop, id: string, chosen: Map<string, string>): Promise<Product | null> {
   const selected = [...chosen].map(([name, label]) => ({ name, label }));
-  const request = {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "UCP-Agent": `profile="${opts.ucpAgentProfile}"`,
-    },
-    // When a combination doesn't exist, the shop drops options from the end of `preferences`, so the newest goes first.
-    body: JSON.stringify({ id, ...(selected.length > 0 ? { selected, preferences: [...chosen.keys()] } : {}) }),
-  };
-  const { res } = await safeFetch(`${endpoint}/catalog/product`, request, opts);
-  if (!res.ok) return null;
-  return readProduct(parseStrictJson<{ product?: Partial<Product> }>(await readLimited(res, MAX_CATALOG_BYTES)).product);
+  // When a combination doesn't exist, the shop drops options from the end of `preferences`, so the newest goes first.
+  const { product } = await shop.getProduct({ id, ...(selected.length > 0 ? { selected, preferences: [...chosen.keys()] } : {}) });
+  return readProduct(product as Partial<Product> | undefined);
 }
 
 const isChosen = (chosen: Map<string, string>, option: SelectedOption) => chosen.get(option.name) === option.label;
@@ -74,11 +63,10 @@ const isChosen = (chosen: Map<string, string>, option: SelectedOption) => chosen
  * works for any product. Returns "none" if nothing can be bought and "stopped" if the person stops.
  */
 async function chooseVariant(
-  endpoint: string,
+  shop: Shop,
   productId: string,
-  shop: Asker,
+  asker: Asker,
   person: Person,
-  opts: UcpOptions,
 ): Promise<Omit<ResolvedItem, "quantity"> | "none" | "stopped"> {
   const chosen = new Map<string, string>();
   /** Values of a first choice that turned out to have nothing in stock. */
@@ -95,7 +83,7 @@ async function chooseVariant(
   };
 
   for (let round = 0; round < MAX_ROUNDS; round += 1) {
-    const product = await getProduct(endpoint, productId, chosen, opts);
+    const product = await getProduct(shop, productId, chosen);
     if (!product) return "none";
     const { selected: used, options } = product;
 
@@ -122,7 +110,7 @@ async function chooseVariant(
     }
 
     const choice: ProductChoice = {
-      shop,
+      shop: asker,
       title: product.title,
       options: options.map((option) => {
         // A shop's stock flags are relative to `selected`, which starts as its own default. "No" only counts
@@ -167,9 +155,8 @@ async function chooseVariant(
 /** Turns the task's items into exact variants, using the shop's catalog for any that name only a product. */
 export async function resolveItems(
   task: Task,
-  shop: { endpoint: string; hasCatalog: boolean },
+  shop: Shop,
   person: Person,
-  opts: UcpOptions,
 ): Promise<ResolvedItem[] | "none" | "stopped"> {
   if (task.action.type !== "ucp") return "none";
   const items: ResolvedItem[] = [];
@@ -179,7 +166,7 @@ export async function resolveItems(
       continue;
     }
     if (!shop.hasCatalog || !person.chooseVariant) return "none";
-    const variant = await chooseVariant(shop.endpoint, item.product_id, askerOf(task, person), person, opts);
+    const variant = await chooseVariant(shop, item.product_id, askerOf(task, person), person);
     if (typeof variant === "string") return variant;
     items.push({ ...variant, quantity: item.quantity });
   }

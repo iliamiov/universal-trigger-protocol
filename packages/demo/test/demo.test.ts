@@ -146,12 +146,23 @@ const ADDRESS = {
 };
 const SHOPPING = { ...local, ucpAgentProfile: "https://agent.example/profile", pollMs: 5 };
 
+let transport: "rest" | "mcp" = "rest";
+/** Runs a shopping test once for each way of talking to the shop. */
+function shopTest(name: string, run: () => Promise<void>) {
+  for (const each of ["rest", "mcp"] as const) {
+    test(`${name} (${each.toUpperCase()})`, async () => {
+      transport = each;
+      await run().finally(() => { transport = "rest"; });
+    });
+  }
+}
+
 /** Runs the shop and Mock Pay, and buys with the given saved details. Colors not saved are chosen as Moss. */
 async function withShop(run: (buy: (details: Record<string, string>, paysInApp: boolean) => Promise<{
   outcome: Awaited<ReturnType<typeof runTask>>; sheets: Sheet[]; asked: ProductChoice[]; opened: string[];
 }>, pay: string, origin: string) => Promise<void>) {
   const pay = await startServer(0, mockPay);
-  const server = await startServer(0, (origin) => shop(origin, { mockPayUrl: pay.origin }));
+  const server = await startServer(0, (origin) => shop(origin, { mockPayUrl: pay.origin, transport }));
   try {
     await run(async (details, paysInApp) => {
       const asked: ProductChoice[] = [];
@@ -179,7 +190,7 @@ async function withShop(run: (buy: (details: Record<string, string>, paysInApp: 
   }
 }
 
-test("shopping: one ad code, one approval, and the order is paid for in the app", async () => {
+shopTest("shopping: one ad code, one approval, and the order is paid for in the app", async () => {
   await withShop(async (buy) => {
     const { outcome, sheets, opened } = await buy({ size: "10" }, true);
     assert.equal(outcome.status, "done");
@@ -191,7 +202,7 @@ test("shopping: one ad code, one approval, and the order is paid for in the app"
   });
 });
 
-test("shopping: without a shared payment method, the person pays on the shop's page", async () => {
+shopTest("shopping: without a shared payment method, the person pays on the shop's page", async () => {
   await withShop(async (buy) => {
     const { outcome, sheets, opened } = await buy({ size: "10" }, false);
     assert.equal(outcome.status, "done");
@@ -200,7 +211,7 @@ test("shopping: without a shared payment method, the person pays on the shop's p
   });
 });
 
-test("shopping: an out-of-stock color is refused and another is chosen", async () => {
+shopTest("shopping: an out-of-stock color is refused and another is chosen", async () => {
   await withShop(async (buy) => {
     const { asked, sheets } = await buy({ size: "10.5", color: "Slate" }, true);
     assert.equal(asked[1].problem, "Out of stock: 10.5, Slate.");

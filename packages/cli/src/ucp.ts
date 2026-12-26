@@ -1,43 +1,14 @@
 import crypto from "node:crypto";
-import { formatMoney, parseStrictJson, TriggerError, readLimited, safeFetch, validateFetchUrl, validateSafeString } from "@universaltrigger/core";
+import { formatMoney, TriggerError, validateFetchUrl, validateSafeString } from "@universaltrigger/core";
 import type { Task } from "@universaltrigger/core";
 import { resolveItems } from "./catalog.ts";
 import type { ResolvedItem } from "./catalog.ts";
 import { askerOf, baseSheet, needsNewApproval, notShared, tellIfSent } from "./client.ts";
-import type { ClientOptions, Outcome, Person, Sheet } from "./client.ts";
+import type { Outcome, Person, Sheet } from "./client.ts";
 import { assertNoCardNumber } from "./payment.ts";
 import type { PaymentHandler } from "./payment.ts";
-
-export type UcpOptions = ClientOptions & { ucpAgentProfile: string };
-
-interface FulfillmentMethod {
-  id: string;
-  type: string;
-  line_item_ids: string[];
-  selected_destination_id?: string | null;
-  destinations?: Record<string, unknown>[];
-  groups?: { id: string; selected_option_id?: string | null; options?: { id: string; totals?: Total[] }[] }[];
-}
-
-interface Total {
-  type: string;
-  amount: number;
-  display_text?: string;
-}
-
-/** The parts of a UCP checkout this client reads (UCP 2026-08-25). */
-interface Checkout {
-  ucp?: { capabilities?: Record<string, unknown>; payment_handlers?: Record<string, { id: string; config?: unknown }[]> };
-  id: string;
-  status: string;
-  currency: string;
-  /** A line with a `parent_id` is part of a bundle: it describes its parent and isn't bought separately. */
-  line_items: { id: string; item: { id: string; title: string }; quantity: number; parent_id?: string }[];
-  totals: Total[];
-  fulfillment?: { methods?: FulfillmentMethod[] };
-  continue_url?: string;
-  order?: { id: string; permalink_url: string };
-}
+import { findShop, ShopError } from "./transport.ts";
+import type { Checkout, Shop, Total, UcpOptions } from "./transport.ts";
 
 const TOTAL_LABELS: Record<string, string> = {
   subtotal: "Subtotal",
@@ -55,42 +26,6 @@ export function safeText(value: unknown, max = 120): string {
   const res = validateSafeString(value as string, max);
   if (!res.ok) throw new TriggerError(res.code, `Unsafe text from the shop: ${res.reason}`);
   return res.normalized;
-}
-
-/** Finds the shop's REST checkout, and whether it can also look up products. */
-async function findShop(origin: string, opts: UcpOptions): Promise<{ endpoint: string; hasCatalog: boolean } | null> {
-  const { res } = await safeFetch(`${origin}/.well-known/ucp`, { headers: { Accept: "application/json" } }, opts);
-  if (!res.ok) return null;
-  const profile = parseStrictJson<{ ucp?: Record<string, Record<string, { transport?: string; endpoint?: string }[]>> }>(
-    await readLimited(res),
-  );
-  if (!profile.ucp?.capabilities?.["dev.ucp.shopping.checkout"]) return null;
-  const rest = profile.ucp.services?.["dev.ucp.shopping"]?.find((service) => service.transport === "rest");
-  if (!rest?.endpoint) return null;
-  return {
-    endpoint: validateFetchUrl(rest.endpoint, opts).href.replace(/\/$/, ""),
-    hasCatalog: Boolean(profile.ucp.capabilities["dev.ucp.shopping.catalog.lookup"]),
-  };
-}
-
-class UcpHttpError extends TriggerError {
-  readonly status: number;
-  constructor(status: number) {
-    super("ERR_UCP", `The shop's checkout returned ${status}`);
-    this.status = status;
-  }
-}
-
-async function call(method: "GET" | "POST" | "PUT", url: string, body: unknown, opts: UcpOptions, key = crypto.randomUUID()): Promise<Checkout> {
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    "UCP-Agent": `profile="${opts.ucpAgentProfile}"`,
-    ...(method === "GET" ? {} : { "Content-Type": "application/json", "Idempotency-Key": key }),
-  };
-  const { res } = await safeFetch(url, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body ?? {}) }, opts);
-  const text = await readLimited(res);
-  if (!res.ok) throw new UcpHttpError(res.status);
-  return parseStrictJson<Checkout>(text);
 }
 
 /** Checks that the checkout is for exactly these items and returns its one total. */
@@ -114,7 +49,8 @@ interface Purchase {
   person: Person;
   opts: UcpOptions;
   items: ResolvedItem[];
-  sessionUrl: string;
+  shop: Shop;
+  checkoutId: string;
 }
 
 /** The name can be saved under either field, and the address covers the ZIP code. */
@@ -165,11 +101,11 @@ function orderPlaced(checkout: Checkout, approved: Sheet, { items, opts }: Purch
 }
 
 /** Reads the checkout until `isFinal` says stop, or time runs out. A failed read is tried again. */
-async function poll(checkout: Checkout, isFinal: (status: string) => boolean, { opts, sessionUrl }: Purchase): Promise<Checkout> {
+async function poll(checkout: Checkout, isFinal: (status: string) => boolean, { opts, shop, checkoutId }: Purchase): Promise<Checkout> {
   let latest = checkout;
   for (let i = 0; i < (opts.pollLimit ?? 150) && !isFinal(latest.status); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, opts.pollMs ?? 2000));
-    latest = await call("GET", sessionUrl, null, opts).catch(() => latest);
+    latest = await shop.get(checkoutId).catch(() => latest);
   }
   return latest;
 }
@@ -208,14 +144,14 @@ async function switchToShopPage(checkout: Checkout, approved: Sheet, purchase: P
   return finishOnShopPage(checkout, approved, purchase);
 }
 
-async function decline({ opts, sessionUrl }: Purchase, message: string): Promise<Outcome> {
-  await call("POST", `${sessionUrl}/cancel`, null, opts).catch(() => {});
+async function decline({ shop, checkoutId }: Purchase, message: string): Promise<Outcome> {
+  await shop.cancel(checkoutId).catch(() => {});
   return { status: "cancelled", message };
 }
 
 /** Approve, read the price again, then open the shop's page to pay. */
 async function payOnShopPage(first: Checkout, purchase: Purchase): Promise<Outcome> {
-  const { person, opts, sessionUrl } = purchase;
+  const { person, opts, shop, checkoutId } = purchase;
   let checkout = first;
   let approved: Sheet | null = null;
   for (let round = 0; round < MAX_ROUNDS; round += 1) {
@@ -226,7 +162,7 @@ async function payOnShopPage(first: Checkout, purchase: Purchase): Promise<Outco
     if (approved && !needsNewApproval(approved, sheet)) return finishOnShopPage(checkout, approved, purchase);
     if (!(await person.approve(sheet)).approved) return decline(purchase, "Nothing was bought.");
     approved = sheet;
-    checkout = await call("GET", sessionUrl, null, opts);
+    checkout = await shop.get(checkoutId);
   }
   throw new TriggerError("ERR_TOO_MANY_CHANGES", "The price kept changing, so nothing was bought");
 }
@@ -273,28 +209,28 @@ function deliveryFor(checkout: Checkout, person: Person): Delivery | null {
 }
 
 /** Sends the approved details, then picks the cheapest delivery option if the shop leaves it open. */
-async function sendDetails(first: Checkout, delivery: Delivery, { opts, sessionUrl }: Purchase): Promise<Checkout> {
+async function sendDetails(first: Checkout, delivery: Delivery, { shop, checkoutId }: Purchase): Promise<Checkout> {
   const body = (checkout: Checkout, methods?: object[]) => ({
     buyer: delivery.buyer,
     line_items: checkout.line_items.filter((line) => !line.parent_id).map(({ id, item, quantity }) => ({ id, item: { id: item.id }, quantity })),
     ...(methods ? { fulfillment: { methods } } : {}),
   });
-  if (!delivery.destination) return call("PUT", sessionUrl, body(first), opts);
+  if (!delivery.destination) return shop.update(checkoutId, body(first));
 
   const existing = first.fulfillment?.methods?.[0];
-  const checkout = await call("PUT", sessionUrl, body(first, [
+  const checkout = await shop.update(checkoutId, body(first, [
     {
       ...(existing ? { id: existing.id } : {}),
       type: "shipping",
       line_item_ids: first.line_items.map((line) => line.id),
       destinations: [delivery.destination],
     },
-  ]), opts);
+  ]));
 
   const method = checkout.fulfillment?.methods?.[0];
   if (!method?.groups?.some((group) => !group.selected_option_id && group.options?.length)) return checkout;
   const cost = (option: { totals?: Total[] }) => option.totals?.find((entry) => entry.type === "total")?.amount ?? Infinity;
-  return call("PUT", sessionUrl, body(checkout, [
+  return shop.update(checkoutId, body(checkout, [
     {
       id: method.id,
       type: "shipping",
@@ -306,22 +242,19 @@ async function sendDetails(first: Checkout, delivery: Delivery, { opts, sessionU
         selected_option_id: group.selected_option_id ?? [...(group.options ?? [])].sort((a, b) => cost(a) - cost(b))[0]?.id,
       })),
     },
-  ]), opts);
+  ]));
 }
 
 /** Reads the checkout a few times, waiting longer each time, until its status moves on. Null if no read worked. */
-async function settle(before: string, { opts, sessionUrl }: Purchase): Promise<Checkout | null> {
+async function settle(before: string, { opts, shop, checkoutId }: Purchase): Promise<Checkout | null> {
   let latest: Checkout | null = null;
   for (let i = 0; i < 4; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, (opts.pollMs ?? 2000) * 2 ** i));
-    latest = (await call("GET", sessionUrl, null, opts).catch(() => null)) ?? latest;
+    latest = (await shop.get(checkoutId).catch(() => null)) ?? latest;
     if (latest && latest.status !== before) break;
   }
   return latest;
 }
-
-/** Answers that mean "busy" or "already working on it", not "no". */
-const NOT_A_REFUSAL = [408, 409, 425, 429];
 
 /**
  * Places the order. Once this request is sent, a missing answer leaves it unclear whether the shop took it, so UCP
@@ -329,15 +262,15 @@ const NOT_A_REFUSAL = [408, 409, 425, 429];
  * unclear. The person must then not be sent anywhere to pay, because the first request may still be going through.
  */
 async function complete(checkout: Checkout, payment: object, purchase: Purchase): Promise<Checkout | null> {
-  const { opts, sessionUrl } = purchase;
+  const { shop, checkoutId } = purchase;
   const key = crypto.randomUUID();
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await call("POST", `${sessionUrl}/complete`, { payment }, opts, key);
+      return await shop.complete(checkoutId, { payment }, key);
     } catch (err) {
       // Only a plain "no" to the very first request proves that nothing is under way.
-      if (attempt === 0 && err instanceof UcpHttpError && err.status < 500 && !NOT_A_REFUSAL.includes(err.status)) {
-        return call("GET", sessionUrl, null, opts).catch(() => checkout);
+      if (attempt === 0 && err instanceof ShopError && err.refused) {
+        return shop.get(checkoutId).catch(() => checkout);
       }
     }
     const latest = await settle(checkout.status, purchase);
@@ -404,7 +337,7 @@ async function payRounds(
       // For example, the bank wants to check it's really them. Afterwards the shop may ask for the payment again.
       const why = "Your order isn't finished yet. The shop or your bank needs you to do something on this page.";
       if (!(await mayOpen(checkout, why, purchase))) {
-        const stopped = await call("POST", `${purchase.sessionUrl}/cancel`, null, purchase.opts).catch(() => null);
+        const stopped = await purchase.shop.cancel(purchase.checkoutId).catch(() => null);
         return stopped?.status === "canceled" ? cancelled() : unclear;
       }
       await person.openUrl(validateFetchUrl(checkout.continue_url, purchase.opts).href);
@@ -435,8 +368,7 @@ type Prepared =
 async function prepare(task: Task, person: Person, opts: UcpOptions): Promise<Prepared | null> {
   const shop = await findShop(task.issuer, opts);
   if (!shop) return null;
-  const { endpoint } = shop;
-  const items = await resolveItems(task, shop, person, opts);
+  const items = await resolveItems(task, shop, person);
   if (items === "none") return null;
   if (items === "stopped") return { stopped: true };
 
@@ -446,8 +378,8 @@ async function prepare(task: Task, person: Person, opts: UcpOptions): Promise<Pr
     line_items: items.map(({ id, quantity }) => ({ item: { id }, quantity })),
     ...(shareZip ? { context: { postal_code: zip } } : {}),
   };
-  const checkout = await call("POST", `${endpoint}/checkout-sessions`, body, opts);
-  const purchase: Purchase = { task, person, opts, items, sessionUrl: `${endpoint}/checkout-sessions/${encodeURIComponent(checkout.id)}` };
+  const checkout = await shop.create(body);
+  const purchase: Purchase = { task, person, opts, items, shop, checkoutId: checkout.id };
   checkoutSheet(checkout, purchase, { paidWith: "" }); // Fails here, before anyone approves, if it can't be shown safely.
 
   // The shop filters its handlers for this order, so the list in the checkout counts, not the one in its profile.

@@ -1,15 +1,25 @@
 # Shopping with UCP
 
-**Draft 0.1. This is a concept.** It was written against UCP release 2026-08-25. It has only been tested with a mock shop and a mock payment provider, and **no real money has moved**. The messages match UCP's published schemas.
+**Draft 0.1. This is a concept.** It was written against UCP release 2026-08-25. Ordering has only been tested with a mock shop and a mock payment provider, and **no real money has moved**. Looking up products has also worked with two live Shopify stores. The messages match UCP's published schemas.
 
 UCP already covers carts, prices, checkout and orders. The Universal Trigger Protocol (UTP) doesn't repeat any of that. It adds the approval sheet in the person's own AI app. **It is designed so that one approval there places the order and pays for it.** Otherwise the person finishes on the shop's page.
 
 ## What works with real shops today
 
-**In-app payment has only worked with the mock shop.** For a real shop, all of this has to be true:
+**In-app payment has only worked with the mock shop.** The Shopify stores we looked at in December 2026 offer UCP only over MCP, which this client supports. This is how far it gets with them:
 
-- **The app speaks the shop's version of UCP.** This client uses UCP over REST. The five Shopify stores we looked at in December 2026 offer it over MCP, which this client doesn't support yet, so it would open their web page.
-- **The shop lets this app place orders.** [Shopify requires a token](https://shopify.dev/docs/agents/carts-and-checkout/checkout-mcp) for that step. According to a reply in [its developer forum](https://community.shopify.dev/t/how-can-a-token-tier-ucp-client-obtain-permission-to-call-complete-checkout/36590), access is granted case by case.
+| Step | Without a token | How we know |
+| :--- | :--- | :--- |
+| Read `/.well-known/ucp`, connect and list the tools | Works | Tried on live stores |
+| Look up a product and narrow it to one variant | Works | Tried on two live stores, with this client |
+| Create, read, update or cancel a checkout | Allowed, with low rate limits | [Shopify's documentation](https://shopify.dev/docs/agents/profiles/auth-and-rate-limiting). **We haven't created a checkout on a live store** |
+| Place the order | Refused. It needs a token with permission to complete purchases | Shopify's documentation |
+
+So without that token, the most to expect is the approval sheet with the shop's price, and then the shop's page to pay on. According to a reply in [Shopify's developer forum](https://community.shopify.dev/t/how-can-a-token-tier-ucp-client-obtain-permission-to-call-complete-checkout/36590), the permission is granted case by case. **This client can't send a token yet.** Shopify also requires the buyer's IP address with every request that carries one.
+
+To place an order in the app at a real shop, all of this has to be true:
+
+- **The shop lets this app place orders,** as above.
 - **They share a payment method,** and the payment provider has accepted the app.
 - **The price is known before approval.** If the shop can only work out tax or delivery from the full address, the person is asked a second time.
 
@@ -59,7 +69,7 @@ A task never lists sizes, colors or any other product option. Those stay in the 
 
 ## Steps
 
-1. The app reads `/.well-known/ucp` on the shop's domain and finds its REST service.
+1. The app reads `/.well-known/ucp` on the shop's domain and finds how to reach its checkout: [REST or MCP](#rest-and-mcp).
 2. For each `product_id`, it chooses a variant, as described below.
 3. It creates a checkout with the exact variants (`POST /checkout-sessions`).
 4. It checks that the checkout has those variants and the prices add up. If not, it stops.
@@ -72,9 +82,38 @@ A task never lists sizes, colors or any other product option. Those stay in the 
 
 UCP asks for "a trusted and deterministic UI for the user to review the checkout details and place the order". **The approval sheet is that UI,** because code builds it from checked data and an AI model can't change it.
 
+## REST and MCP
+
+A shop can offer the same UCP calls over REST, MCP or both. The app uses REST if it's there, because it takes fewer requests, and MCP otherwise. **Every rule on this page applies to both.** The steps above show the REST calls. These are the MCP tools:
+
+| REST | MCP tool |
+| :--- | :--- |
+| `POST /catalog/product` | `get_product` |
+| `POST /checkout-sessions` | `create_checkout` |
+| `GET /checkout-sessions/{id}` | `get_checkout` |
+| `PUT /checkout-sessions/{id}` | `update_checkout` |
+| `POST /checkout-sessions/{id}/complete` | `complete_checkout` |
+| `POST /checkout-sessions/{id}/cancel` | `cancel_checkout` |
+
+Over MCP:
+
+- **The app's profile goes in `meta["ucp-agent"]`,** not in a header. The shop fetches that address, so it must be public. Shopify refuses the request if it can't.
+- **The `Idempotency-Key` becomes `meta["idempotency-key"]`,** for placing an order and for cancelling.
+- **The app connects with MCP's `initialize` handshake,** and sends back a session ID if it's given one. If the shop refuses the handshake, the app uses the newer form of MCP (2026-07-28), which has none.
+- **The answer is in `structuredContent`.** It can arrive as JSON or as an event stream, and the app must accept both.
+- **Only a clear refusal counts as "no" to an order:** a 4xx status other than `408`, `409`, `425` or `429`, or a JSON-RPC error that means the request never ran (`-32700`, `-32600`, `-32601` or `-32602`). For any other error, or an answer without a checkout, the order may exist. See [When something changes](#when-something-changes).
+
+What live Shopify stores did that you might not expect:
+
+- They gave no session ID, and answered with plain JSON.
+- They support the handshake up to MCP 2025-11-25. Asked for a version they don't know, they offered 2024-11-05.
+- Without a selection, `get_product` leaves out which options are in stock. For a sold-out selection it returns no variants.
+- An unknown product or checkout comes back with status 200, `isError: true` and no product or checkout.
+- Each answer carries everything twice, plus about 5 KB about the shop. One answer with four variants took 48 KB.
+
 ## Choosing a variant
 
-This uses UCP's Get Product call (`POST /catalog/product`), part of `dev.ucp.shopping.catalog.lookup`.
+This uses UCP's Get Product call, part of `dev.ucp.shopping.catalog.lookup`.
 
 1. The app asks for the product and gets its options, such as Size and Color.
 2. It may suggest a saved preference, such as a size, and asks the person for the rest. **The person confirms each choice before it is sent,** after seeing the shop's domain. An AI model may help with suggestions.

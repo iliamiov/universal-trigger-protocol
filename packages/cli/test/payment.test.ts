@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import runner from "node:test";
 import { generateEd25519Keypair, signTask, TASK_MEDIA_TYPE } from "@universaltrigger/core";
 import type { Task } from "@universaltrigger/core";
 import { mockPayHandler, renderSheet, runTask } from "../src/index.ts";
 import type { ClientOptions, PaymentHandler, PaymentInstrument, PaymentRequest, Person, Sheet } from "../src/index.ts";
+import { overMcp, TRANSPORTS } from "./over-mcp.ts";
 
 const ORIGIN = "https://solaris.example";
 const PAGE = "https://pay.solaris.example/chk_1";
@@ -99,6 +100,17 @@ const money = (total: number, delivery = "Delivery") => ({
 });
 const ORDER = { status: "completed", order: { id: "SR-1", permalink_url: `${ORIGIN}/orders/1` } };
 
+let transport: (typeof TRANSPORTS)[number] = "REST";
+/** Runs a test once for each way of talking to the shop. */
+function test(name: string, run: () => Promise<void>) {
+  for (const each of TRANSPORTS) {
+    runner(`${name} (${each})`, async () => {
+      transport = each;
+      await run().finally(() => { transport = "REST"; });
+    });
+  }
+}
+
 function setup(steps: Parameters<typeof shop>[0], extra: { person?: Partial<Person>; pay?: PaymentHandler["pay"]; opts?: Partial<ClientOptions>; answers?: boolean[] } = {}) {
   const site = shop(steps);
   const sheets: Sheet[] = [];
@@ -127,7 +139,7 @@ function setup(steps: Parameters<typeof shop>[0], extra: { person?: Partial<Pers
       return extra.pay ? extra.pay(request) : { type: "card", credential: { type: "token", token: `tok_${request.amount}` } };
     },
   };
-  const opts: ClientOptions = { fetchImpl: site.fetchImpl, ucpAgentProfile: "https://agent.example/p", pollMs: 1, pollLimit: 5, paymentHandlers: [wallet], ...extra.opts };
+  const opts: ClientOptions = { fetchImpl: transport === "MCP" ? overMcp(site.fetchImpl) : site.fetchImpl, ucpAgentProfile: "https://agent.example/p", pollMs: 1, pollLimit: 5, paymentHandlers: [wallet], ...extra.opts };
   return { site, sheets, opened, payments, run: () => runTask(`${ORIGIN}/ad`, person, opts) };
 }
 
@@ -340,6 +352,6 @@ test("the cheapest delivery is chosen when the shop leaves it open, and a cost f
   assert.equal(t.sheets.length, 2);
 });
 
-test("Mock Pay refuses to talk to anything but this computer", () => {
+runner("Mock Pay refuses to talk to anything but this computer", () => {
   assert.throws(() => mockPayHandler("https://pay.example"), code("ERR_MOCK_PAY"));
 });

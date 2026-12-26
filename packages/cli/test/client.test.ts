@@ -6,6 +6,7 @@ import { generateEd25519Keypair, RESULT_MEDIA_TYPE, signResult, signTask, TASK_M
 import type { Cost, Submission, Task, UcpItem } from "@universaltrigger/core";
 import { matchOptions, needsNewApproval, renderSheet, runTask } from "../src/index.ts";
 import type { ClientOptions, Person, ProductChoice, Sheet } from "../src/index.ts";
+import { overMcp, TRANSPORTS } from "./over-mcp.ts";
 
 const ORIGIN = "https://voltgrid.example";
 const { publicJwk, privateKey } = generateEd25519Keypair("k1");
@@ -216,6 +217,17 @@ interface CatalogRequest {
   preferences?: string[];
 }
 
+let transport: (typeof TRANSPORTS)[number] = "REST";
+/** Runs a shopping test once for each way of talking to the shop. */
+function shopTest(name: string, run: () => Promise<void>) {
+  for (const each of TRANSPORTS) {
+    test(`${name} (${each})`, async () => {
+      transport = each;
+      await run().finally(() => { transport = "REST"; });
+    });
+  }
+}
+
 function ucpSite(totals: { amount: number; tax?: number; quantity?: number; currency?: string; title?: string; fee?: string; status?: string; noPage?: boolean; id?: string }[], profile = true, shop: { items?: UcpItem[]; catalog?: (body: CatalogRequest) => unknown } = {}) {
   let bought = "shoe";
   const catalogCalls: CatalogRequest[] = [];
@@ -266,11 +278,11 @@ function ucpSite(totals: { amount: number; tax?: number; quantity?: number; curr
     }
     return new Response(signTask(shopTask, privateKey, "k1"), { headers: { "Content-Type": TASK_MEDIA_TYPE } });
   }) as unknown as typeof fetch;
-  const opts: ClientOptions = { fetchImpl, ucpAgentProfile: "https://agent.example/profile", pollMs: 1 };
+  const opts: ClientOptions = { fetchImpl: transport === "MCP" ? overMcp(fetchImpl) : fetchImpl, ucpAgentProfile: "https://agent.example/profile", pollMs: 1 };
   return { opts, calls, catalogCalls };
 }
 
-test("UCP: the price comes from the shop's checkout, and payment happens there", async () => {
+shopTest("UCP: the price comes from the shop's checkout, and payment happens there", async () => {
   const s = ucpSite([{ amount: 15120 }, { amount: 15120 }]);
   const p = person();
   const outcome = await runTask(`${ORIGIN}/6`, p.value, s.opts);
@@ -283,7 +295,7 @@ test("UCP: the price comes from the shop's checkout, and payment happens there",
   assert.equal(s.calls[0].agent, 'profile="https://agent.example/profile"');
 });
 
-test("UCP: a price rise after approval asks again, and a drop doesn't", async () => {
+shopTest("UCP: a price rise after approval asks again, and a drop doesn't", async () => {
   const up = person();
   await runTask(`${ORIGIN}/6`, up.value, ucpSite([{ amount: 15120 }, { amount: 16000 }, { amount: 16000 }]).opts);
   assert.deepEqual(up.sheets.map((sheet) => sheet.price?.amount), [15120, 16000]);
@@ -292,7 +304,7 @@ test("UCP: a price rise after approval asks again, and a drop doesn't", async ()
   assert.equal(down.sheets.length, 1);
 });
 
-test("UCP: a renamed item or line asks again, even at the same or a lower price", async () => {
+shopTest("UCP: a renamed item or line asks again, even at the same or a lower price", async () => {
   for (const next of [{ amount: 15120, title: "Used shoe" }, { amount: 15000, title: "Used shoe" }, { amount: 15000, fee: "Service fee" }]) {
     const p = person();
     await runTask(`${ORIGIN}/6`, p.value, ucpSite([{ amount: 15120 }, next, next]).opts);
@@ -300,7 +312,7 @@ test("UCP: a renamed item or line asks again, even at the same or a lower price"
   }
 });
 
-test("UCP: a checkout that is cancelled or loses its payment page after approval stops cleanly", async () => {
+shopTest("UCP: a checkout that is cancelled or loses its payment page after approval stops cleanly", async () => {
   const gone = person();
   const outcome = await runTask(`${ORIGIN}/6`, gone.value, ucpSite([{ amount: 15120 }, { amount: 15120, status: "canceled", noPage: true }, { amount: 15120 }]).opts);
   assert.equal(outcome.status, "cancelled");
@@ -310,13 +322,13 @@ test("UCP: a checkout that is cancelled or loses its payment page after approval
   assert.deepEqual(stuck.opened, []);
 });
 
-test("UCP: different items are never offered for approval, and the shop's page opens instead", async () => {
+shopTest("UCP: different items are never offered for approval, and the shop's page opens instead", async () => {
   const p = person();
   assert.equal((await runTask(`${ORIGIN}/6`, p.value, ucpSite([{ amount: 15120, quantity: 2 }]).opts)).status, "handed_off");
   assert.deepEqual([p.sheets.length, p.sheets[0].price, p.sheets[0].opensPage?.url], [1, undefined, `${ORIGIN}/6`]);
 });
 
-test("UCP: the ZIP code is sent only with permission", async () => {
+shopTest("UCP: the ZIP code is sent only with permission", async () => {
   const details = { postal_code: "94107" };
   const no = ucpSite([{ amount: 15120 }, { amount: 15120 }]);
   await runTask(`${ORIGIN}/6`, person({ details }).value, no.opts);
@@ -326,7 +338,7 @@ test("UCP: the ZIP code is sent only with permission", async () => {
   assert.deepEqual(yes.calls[0].body?.context, { postal_code: "94107" });
 });
 
-test("UCP: without a usable checkout, the shop's web page opens", async () => {
+shopTest("UCP: without a usable checkout, the shop's web page opens", async () => {
   const p = person();
   const outcome = await runTask(`${ORIGIN}/6`, p.value, ucpSite([], false).opts);
   assert.equal(outcome.status, "handed_off");
@@ -376,7 +388,7 @@ function chooser(answers: (Record<string, string> | undefined)[]) {
 const flags = (product: ProductChoice, name: string) =>
   Object.fromEntries(product.options.find((option) => option.name === name)!.values.map((value) => [value.label, value.available]));
 
-test("UCP catalog: a product is narrowed to one variant, which is what gets bought and shown", async () => {
+shopTest("UCP catalog: a product is narrowed to one variant, which is what gets bought and shown", async () => {
   const s = ucpSite(PAID, true, { items: SHOE, catalog: catalog({ "9/Slate": true, "9/Moss": true, "10/Slate": true, "10/Moss": true }) });
   const p = chooser([{ Size: "10" }, { Color: "Moss" }]);
   assert.equal((await runTask(`${ORIGIN}/6`, p.value, s.opts)).status, "done");
@@ -387,7 +399,7 @@ test("UCP catalog: a product is narrowed to one variant, which is what gets boug
   assert.deepEqual(Object.keys(s.catalogCalls[2]).sort(), ["id", "preferences", "selected"], "nothing else about the person is sent");
 });
 
-test("UCP catalog: works for any option names, and all at once", async () => {
+shopTest("UCP catalog: works for any option names, and all at once", async () => {
   const beans = catalog({ "Whole bean/1 kg/Dark": true, "Espresso/1 kg/Dark": true, "Espresso/250 g/Light": true }, ["Grind", "Weight", "Roast"]);
   const s = ucpSite(PAID, true, { items: SHOE, catalog: beans });
   const p = chooser([{ Grind: "Espresso", Weight: "250 g", Roast: "Light" }]);
@@ -396,7 +408,7 @@ test("UCP catalog: works for any option names, and all at once", async () => {
   assert.equal(p.sheets[0].lines[0].label, "1 x Trail shoe · Grind: Espresso · Weight: 250 g · Roast: Light");
 });
 
-test("UCP catalog: an out-of-stock variant is never bought, and the next question says why", async () => {
+shopTest("UCP catalog: an out-of-stock variant is never bought, and the next question says why", async () => {
   const s = ucpSite(PAID, true, { items: SHOE, catalog: catalog({ "9/Slate": true, "9/Moss": true, "10/Slate": false, "10/Moss": true }) });
   const p = chooser([{ Size: "10", Color: "Slate" }, { Color: "Moss" }]);
   await runTask(`${ORIGIN}/6`, p.value, s.opts);
@@ -409,7 +421,7 @@ test("UCP catalog: an out-of-stock variant is never bought, and the next questio
   await assert.rejects(runTask(`${ORIGIN}/6`, insists.value, ucpSite(PAID, true, { items: SHOE, catalog: catalog({ "9/Slate": true, "10/Slate": false, "10/Moss": true }) }).opts), code("ERR_INVALID_CHOICE"));
 });
 
-test("UCP catalog: a flag that depends on the shop's own default selection isn't shown as out of stock", async () => {
+shopTest("UCP catalog: a flag that depends on the shop's own default selection isn't shown as out of stock", async () => {
   // The featured variant is 9/Slate, so the shop first marks 10 as unavailable, though 10/Moss can be bought.
   const s = ucpSite(PAID, true, { items: SHOE, catalog: catalog({ "9/Slate": true, "10/Slate": false, "10/Moss": true }) });
   const p = chooser([{ Size: "10" }, { Color: "Moss" }]);
@@ -417,7 +429,7 @@ test("UCP catalog: a flag that depends on the shop's own default selection isn't
   assert.deepEqual(flags(p.asked[0], "Size"), { 9: true, 10: undefined });
 });
 
-test("UCP catalog: a combination that doesn't exist is asked again, not swapped", async () => {
+shopTest("UCP catalog: a combination that doesn't exist is asked again, not swapped", async () => {
   const s = ucpSite(PAID, true, { items: SHOE, catalog: catalog({ "9/Slate": true, "9/Moss": true, "10/Slate": true }) });
   const p = chooser([{ Size: "10", Color: "Moss" }, { Color: "Slate" }]);
   await runTask(`${ORIGIN}/6`, p.value, s.opts);
@@ -425,7 +437,7 @@ test("UCP catalog: a combination that doesn't exist is asked again, not swapped"
   assert.equal(p.sheets[0].lines[0].label, "1 x Trail shoe · Size: 10 · Color: Slate");
 });
 
-test("UCP catalog: a size with nothing in stock sends the person back to choose another", async () => {
+shopTest("UCP catalog: a size with nothing in stock sends the person back to choose another", async () => {
   const s = ucpSite(PAID, true, { items: SHOE, catalog: catalog({ "9/Slate": true, "9/Moss": true, "10/Slate": false, "10/Moss": false }) });
   const p = chooser([{ Size: "10" }, { Size: "9" }, { Color: "Moss" }]);
   await runTask(`${ORIGIN}/6`, p.value, s.opts);
@@ -434,7 +446,7 @@ test("UCP catalog: a size with nothing in stock sends the person back to choose 
   assert.equal(p.sheets[0].lines[0].label, "1 x Trail shoe · Size: 9 · Color: Moss");
 });
 
-test("UCP catalog: the shop's web page opens when a variant can't be chosen here", async () => {
+shopTest("UCP catalog: the shop's web page opens when a variant can't be chosen here", async () => {
   const sold = catalog({ "9/Slate": false, "10/Slate": false });
   const twins = () => ({ title: "Trail shoe", variants: [{ id: "a" }, { id: "b" }] });
   const stubborn = () => ({ title: "Trail shoe", options: [{ name: "Size", values: [{ label: "9" }] }], variants: [] });
@@ -462,7 +474,7 @@ test("UCP catalog: the shop's web page opens when a variant can't be chosen here
   }
 });
 
-test("UCP catalog: stopping, a single variant, and a shop that swaps the variant", async () => {
+shopTest("UCP catalog: stopping, a single variant, and a shop that swaps the variant", async () => {
   const stock = catalog({ "9/Slate": true, "10/Slate": true });
   const stop = ucpSite(PAID, true, { items: SHOE, catalog: stock });
   assert.equal((await runTask(`${ORIGIN}/6`, chooser([undefined]).value, stop.opts)).status, "cancelled");
@@ -479,7 +491,7 @@ test("UCP catalog: stopping, a single variant, and a shop that swaps the variant
   assert.deepEqual(p.sheets.map((sheet) => sheet.price), [undefined], "the swapped shoe is never shown as an order");
 });
 
-test("UCP catalog: an exact id still skips the catalog", async () => {
+shopTest("UCP catalog: an exact id still skips the catalog", async () => {
   const s = ucpSite(PAID, true, { catalog: catalog({ "9/Slate": true }) });
   const p = chooser([]);
   assert.equal((await runTask(`${ORIGIN}/6`, p.value, s.opts)).status, "done");

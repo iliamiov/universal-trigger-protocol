@@ -69,6 +69,8 @@ interface Checkout {
   problem?: string;
 }
 
+type Change = "create" | "update" | "complete" | "cancel";
+
 interface CheckoutRequest {
   line_items?: { id?: string; item?: { id?: string }; quantity?: number }[];
   context?: { postal_code?: string };
@@ -81,11 +83,15 @@ const HANDLER = { id: "mock_pay_1", version: UCP_VERSION, available_instruments:
 const TAX_RATE = 0.0875;
 const DELIVERY = { id: "standard", title: "Standard delivery, 3 to 5 days", totals: [{ type: "total", amount: 0 }] };
 
-/**
- * A stand-in for a shop's UCP catalog and checkout. It covers only the calls the client makes. With `mockPayUrl` it
- * takes Mock Pay tokens in the app. Without it, buyers pay on the shop's page.
- */
-export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {}): Handler {
+export interface ShopOptions {
+  /** Takes Mock Pay tokens in the app. Without it, buyers pay on the shop's page. */
+  mockPayUrl?: string;
+  /** How apps talk to the shop. Real Shopify stores offer only "mcp". */
+  transport?: "rest" | "mcp";
+}
+
+/** A stand-in for a shop's UCP catalog and checkout. It covers only the calls the client makes. */
+export function shop(origin: string, { mockPayUrl, transport = "rest" }: ShopOptions = {}): Handler {
   const issuer = createIssuer(origin);
   const checkouts = new Map<string, Checkout>();
   /** Answers already given, so a repeated request with the same key can't place a second order. */
@@ -181,50 +187,102 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
     checkout.problem = "The payment was declined.";
   };
 
-  const checkoutApi = async (req: Request, res: http.ServerResponse) => {
-    if (!req.headers["ucp-agent"]) throw new HttpError(400, "UCP-Agent is missing");
-    const [id, action] = req.path.slice("/ucp/checkout-sessions".length).split("/").filter(Boolean);
-    if (req.method === "GET") return sendJson(res, 200, view(find(id)));
-
-    if (!req.headers["idempotency-key"]) throw new HttpError(400, "Idempotency-Key is missing");
-    const key = `${req.path} ${String(req.headers["idempotency-key"])}`;
-    const before = answers.get(key);
-    if (before && before.body !== req.body) throw new HttpError(409, "This key was used for a different request");
-    if (before) return sendJson(res, id ? 200 : 201, await before.view);
-    // Remembered before any waiting, so a repeat that arrives early shares this answer instead of starting again.
-    const answer = change(req, id, action);
-    answers.set(key, { body: req.body, view: answer });
-    answer.catch(() => answers.delete(key));
-    return sendJson(res, id ? 200 : 201, await answer);
-  };
-
-  const change = async (req: Request, id: string | undefined, action: string | undefined) => {
-    const body = parseStrictJson<CheckoutRequest>(req.body);
-
-    let checkout: Checkout;
-    if (!id && req.method === "POST") {
+  const change = async (what: Change, id: string | undefined, body: CheckoutRequest) => {
+    if (what === "create") {
       const line = body.line_items?.[0];
       const variant = VARIANTS.find((item) => item.id === line?.item?.id && item.available);
       if (body.line_items?.length !== 1 || !line || !variant || !Number.isSafeInteger(line.quantity) || (line.quantity as number) < 1) {
         throw new HttpError(400, "Unknown or unavailable item");
       }
-      checkout = { id: newId("chk"), variantId: variant.id, quantity: line.quantity as number, zip: body.context?.postal_code, status: "open" };
-      checkouts.set(checkout.id, checkout);
-    } else {
-      checkout = find(id ?? "");
-      if (checkout.status !== "open") throw new HttpError(409, "This checkout is closed, or a payment is under way");
-      if (req.method === "PUT" && !action) {
-        checkout.email = body.buyer?.email;
-        checkout.address = body.fulfillment?.methods?.[0]?.destinations?.[0];
-      } else if (req.method === "POST" && action === "complete") {
-        await complete(checkout, body);
-      } else if (req.method === "POST" && action === "cancel") {
-        checkout.status = "canceled";
-      } else {
-        throw new HttpError(404, "Not found");
-      }
+      const created: Checkout = { id: newId("chk"), variantId: variant.id, quantity: line.quantity as number, zip: body.context?.postal_code, status: "open" };
+      checkouts.set(created.id, created);
+      return view(created);
+    }
+    const checkout = find(id ?? "");
+    if (checkout.status !== "open") throw new HttpError(409, "This checkout is closed, or a payment is under way");
+    if (what === "complete") await complete(checkout, body);
+    else if (what === "cancel") checkout.status = "canceled";
+    else {
+      checkout.email = body.buyer?.email;
+      checkout.address = body.fulfillment?.methods?.[0]?.destinations?.[0];
     }
     return view(checkout);
+  };
+
+  /** Makes a change once per key, however often it's asked for. */
+  const changeOnce = (what: Change, id: string | undefined, key: string, raw: string): Promise<unknown> => {
+    const name = `${what} ${id} ${key}`;
+    const before = answers.get(name);
+    if (before && before.body !== raw) throw new HttpError(409, "This key was used for a different request");
+    if (before) return before.view;
+    // Remembered before any waiting, so a repeat that arrives early shares this answer instead of starting again.
+    const answer = change(what, id, parseStrictJson<CheckoutRequest>(raw));
+    answers.set(name, { body: raw, view: answer });
+    answer.catch(() => answers.delete(name));
+    return answer;
+  };
+
+  const lookUp = (body: { id: string; selected?: { name: string; label: string }[]; preferences?: string[] }) => {
+    const product = productView(body.id, body.selected, body.preferences);
+    const ucp = { version: UCP_VERSION, capabilities: { "dev.ucp.shopping.catalog.lookup": [{ version: UCP_VERSION }] } };
+    // UCP reports an unknown product as a normal response, not an HTTP error.
+    return product ? { ucp, product } : problem("not_found", "No such product");
+  };
+  const problem = (code: string, content: string) => ({
+    ucp: { version: UCP_VERSION, status: "error" },
+    messages: [{ type: "error", code, content, severity: "unrecoverable" }],
+  });
+
+  const restApi = async (req: Request, res: http.ServerResponse) => {
+    if (!req.headers["ucp-agent"]) throw new HttpError(400, "UCP-Agent is missing");
+    if (req.path === "/ucp/catalog/product" && req.method === "POST") return sendJson(res, 200, lookUp(parseStrictJson(req.body)));
+    const [collection, id, action] = req.path.slice("/ucp/".length).split("/");
+    if (collection !== "checkout-sessions") throw new HttpError(404, "Not found");
+    if (req.method === "GET" && id && !action) return sendJson(res, 200, view(find(id)));
+
+    const changes: Record<string, Change> = id ? { "PUT ": "update", "POST complete": "complete", "POST cancel": "cancel" } : { "POST ": "create" };
+    const what = changes[`${req.method} ${action ?? ""}`];
+    if (!what) throw new HttpError(404, "Not found");
+    const key = req.headers["idempotency-key"];
+    if (!key) throw new HttpError(400, "Idempotency-Key is missing");
+    return sendJson(res, id ? 200 : 201, await changeOnce(what, id, String(key), req.body));
+  };
+
+  /** The same calls as MCP tools, with answers shaped like the ones live Shopify stores sent in December 2026. */
+  const mcpApi = async (req: Request, res: http.ServerResponse) => {
+    const { id, method, params } = parseStrictJson<{ id?: number; method: string; params?: Record<string, any> }>(req.body);
+    const fail = (status: number, code: number, message: string, data?: unknown) => sendJson(res, status, { jsonrpc: "2.0", id, error: { code, message, data } });
+    const reply = (result: object) => sendJson(res, 200, { jsonrpc: "2.0", id, result });
+
+    if (method === "initialize") return reply({ protocolVersion: params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: NAME, version: "0.1.0" } });
+    if (method === "notifications/initialized") return sendJson(res, 200, {});
+    if (method !== "tools/call") return fail(200, -32601, "Method not found", method);
+
+    const { meta, id: checkoutId, checkout, catalog } = params?.arguments ?? {};
+    if (!meta?.["ucp-agent"]?.profile) {
+      return fail(422, -32001, "UCP discovery failed", { code: "invalid_profile_url", content: "Unable to fetch agent profile: Missing profile uri" });
+    }
+    const change = (what: Change) => changeOnce(what, checkoutId, meta["idempotency-key"] ?? newId("key"), JSON.stringify(checkout ?? {}));
+    const tools: Record<string, () => unknown> = {
+      get_product: () => lookUp(catalog),
+      create_checkout: () => change("create"),
+      get_checkout: () => view(find(checkoutId)),
+      update_checkout: () => change("update"),
+      complete_checkout: () => change("complete"),
+      cancel_checkout: () => change("cancel"),
+    };
+    const name = params?.name;
+    if (!Object.hasOwn(tools, name)) return fail(200, -32602, "Unknown tool", name);
+    if (["complete_checkout", "cancel_checkout"].includes(name) && !meta["idempotency-key"]) return fail(200, -32602, "idempotency-key is missing");
+    let answer: any;
+    try {
+      answer = await tools[name]();
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      if (err.status === 409) return fail(409, -32000, err.message);
+      answer = problem("invalid", err.message);
+    }
+    return reply({ content: [{ type: "text", text: JSON.stringify(answer) }], isError: answer.ucp.status === "error", structuredContent: answer });
   };
 
   return (req, res) => {
@@ -233,7 +291,7 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
       return sendJson(res, 200, {
         ucp: {
           version: UCP_VERSION,
-          services: { "dev.ucp.shopping": [{ version: UCP_VERSION, transport: "rest", endpoint: `${origin}/ucp` }] },
+          services: { "dev.ucp.shopping": [{ version: UCP_VERSION, transport, endpoint: `${origin}/ucp${transport === "mcp" ? "/mcp" : ""}` }] },
           capabilities: {
             "dev.ucp.shopping.checkout": [
               { version: UCP_VERSION, schema: `https://ucp.dev/${UCP_VERSION}/schemas/shopping/checkout.json` },
@@ -275,19 +333,8 @@ export function shop(origin: string, { mockPayUrl }: { mockPayUrl?: string } = {
       };
       return send(res, 200, TASK_MEDIA_TYPE, signTask(task, issuer.privateKey, issuer.kid, { allowLocalhost: true }));
     }
-    if (req.path === "/ucp/catalog/product" && req.method === "POST") {
-      if (!req.headers["ucp-agent"]) throw new HttpError(400, "UCP-Agent is missing");
-      const body = parseStrictJson<{ id: string; selected?: { name: string; label: string }[]; preferences?: string[] }>(req.body);
-      const product = productView(body.id, body.selected, body.preferences);
-      const ucp = { version: UCP_VERSION, capabilities: { "dev.ucp.shopping.catalog.lookup": [{ version: UCP_VERSION }] } };
-      if (product) return sendJson(res, 200, { ucp, product });
-      // UCP reports an unknown product as a normal response, not an HTTP error.
-      return sendJson(res, 200, {
-        ucp: { ...ucp, status: "error" },
-        messages: [{ type: "error", code: "not_found", content: "No such product", severity: "unrecoverable" }],
-      });
-    }
-    if (req.path === "/ucp/checkout-sessions" || req.path.startsWith("/ucp/checkout-sessions/")) return checkoutApi(req, res);
+    if (transport === "mcp" && req.path === "/ucp/mcp" && req.method === "POST") return mcpApi(req, res);
+    if (transport === "rest" && req.path.startsWith("/ucp/")) return restApi(req, res);
     if (req.path.startsWith("/pay/")) {
       const checkout = find(req.path.slice(5));
       if (req.method === "POST" && checkout.status === "open") placeOrder(checkout);
